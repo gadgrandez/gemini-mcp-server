@@ -1,0 +1,120 @@
+import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
+import { buildConfig, createClient } from './lib/config.js';
+import { createJobStore } from './lib/jobs.js';
+import { createUsageReporter } from './lib/usage.js';
+import { registerMediaTools } from './tools/media.js';
+import { registerFileTools } from './tools/files.js';
+import { registerGeminiTools } from './tools/gemini.js';
+import { registerResearchTools } from './tools/research.js';
+import { registerJobTools } from './tools/jobs.js';
+import { registerSearchTools } from './tools/search.js';
+import { registerImageTools } from './tools/image.js';
+
+export const VERSION = '4.1.0';
+export { createJobStore };
+
+function instructions(local) {
+  const sources = local
+    ? 'Sources can be absolute local paths, Files API names, https/gs URLs, or YouTube URLs for video. ' +
+      'For several questions about the same large file, upload it once with gemini_upload_file and ' +
+      'pass the returned files/... name as the source. '
+    : 'Sources can be https/gs URLs, or YouTube URLs for video. ' +
+      'This server cannot read files on the user’s computer. ';
+  return (
+    'Gemini tools. Use gemini_analyze_video to watch videos, gemini_analyze_audio to ' +
+    'listen to audio, and gemini_transcribe_audio for transcripts with speaker labels and timestamps. ' +
+    sources +
+    'gemini_deep_research produces cited web research reports, gemini_search answers with Google Search ' +
+    '(and optionally Google Maps) grounding, gemini_embed creates multimodal embeddings, and gemini_chat ' +
+    'asks Gemini for a second opinion. gemini_generate_image creates and edits images and returns them. ' +
+    'Calls that take longer than the call window return a job ID ' +
+    'instead of a result: the work keeps running, and gemini_job_status returns the result. Never ' +
+    'restart or re-upload the work in that case.'
+  );
+}
+
+/**
+ * What Google billed for one unit of work, passed to `onUsage`.
+ *
+ * @typedef {object} UsageReport
+ * @property {string} tool Tool that did the work: gemini_chat, gemini_search,
+ *   gemini_analyze_video, gemini_analyze_audio, gemini_transcribe_audio,
+ *   gemini_analyze_image, gemini_analyze_document, gemini_deep_research,
+ *   gemini_check_research, gemini_embed or gemini_generate_image.
+ * @property {string} model Model or agent ID actually used (the call's model, else the configured
+ *   default; for Deep Research, the agent ID).
+ * @property {'done' | 'pending'} state 'done' when the work ended, successfully or not; 'pending'
+ *   when Deep Research was started and is still running on Google (see workRef).
+ * @property {object} [usage] The Interactions API `usage` object as Google returned it
+ *   (total_input_tokens, total_cached_tokens, total_output_tokens, total_thought_tokens,
+ *   total_tool_use_tokens, the *_by_modality arrays, grounding_tool_count). Continuation hops
+ *   of one streamed call are summed. Omitted when Google returned none.
+ * @property {{ modality: string, tokens: number }[]} [embedding] Input tokens per modality
+ *   (lowercase: text, image, audio, video, document, unspecified) for gemini_embed, when the
+ *   embedding response carries token counts.
+ * @property {number} searchQueries Google Search and Google Maps grounding queries Gemini ran,
+ *   not deduplicated across steps (Google bills each query).
+ * @property {string} [workRef] Deep Research interaction ID.
+ */
+
+/**
+ * Creates a Gemini MCP server bound to one API key. Use it as the factory of
+ * createMcpHandler (HTTP) or serveStdio, which may build one instance per
+ * request. Running jobs live in `jobs`: pass the same store for every request
+ * of one user, and a separate store for each user.
+ *
+ * @param {object} options
+ * @param {string} options.apiKey Gemini API key.
+ * @param {Record<string, string|undefined>} [options.env] GEMINI_* settings (see README).
+ * @param {string} [options.baseUrl] Gemini API base URL override.
+ * @param {object} [options.local] Local file access (lib/local-files.js). Omit it on hosted
+ *   servers: local paths and Files API names are then rejected, no tool reads or writes files,
+ *   and gemini_list_files and gemini_delete_file are not offered.
+ * @param {ReturnType<typeof createJobStore>} [options.jobs] Job store shared by the user's
+ *   requests; a new, private store when omitted.
+ * @param {(report: UsageReport) => void | Promise<void>} [options.onUsage] Called once at the end
+ *   of every unit of work billed by Google, including failed work and work that finishes in a
+ *   background job after its call returned. Deep Research reports 'pending' when it returns
+ *   without the report and 'done' when a call observes it finished. Calls that never reach
+ *   Google report nothing. Errors and rejections from onUsage are ignored; it is awaited
+ *   before the tool result is returned.
+ */
+export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage } = {}) {
+  const config = buildConfig(env);
+  const ctx = {
+    ai: createClient(apiKey, config, baseUrl ?? env.GEMINI_BASE_URL),
+    config,
+    jobs,
+    local,
+    reportUsage: createUsageReporter(onUsage),
+  };
+
+  const server = new McpServer(
+    { name: 'gemini-mcp-server', version: VERSION },
+    { instructions: instructions(Boolean(local)) },
+  );
+
+  registerMediaTools(server, ctx);
+  registerFileTools(server, ctx);
+  registerGeminiTools(server, ctx);
+  registerResearchTools(server, ctx);
+  registerSearchTools(server, ctx);
+  registerImageTools(server, ctx);
+  registerJobTools(server, ctx);
+
+  return server;
+}
+
+/**
+ * Web-standard HTTP handler ({ fetch, close }) for hosted use, e.g. on
+ * Cloudflare Workers. It serves MCP 2026-07-28 clients and, statelessly,
+ * 2025-era clients that open with initialize. Each request gets a fresh
+ * server from createServer(options); pass the user's job store in
+ * options.jobs so their jobs survive between requests, and options.onUsage
+ * to receive what Google billed for each request.
+ *
+ * @param {Parameters<typeof createServer>[0]} options
+ */
+export function createHttpHandler(options) {
+  return createMcpHandler(() => createServer(options));
+}

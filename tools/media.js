@@ -1,37 +1,39 @@
 import { z } from 'zod';
-import { config, THINKING_LEVELS, MEDIA_RESOLUTIONS } from '../lib/config.js';
-import { resolveSource } from '../lib/sources.js';
+import { THINKING_LEVELS, MEDIA_RESOLUTIONS } from '../lib/config.js';
+import { resolveSource, sourceDescription } from '../lib/sources.js';
 import { runInteraction, usageLine } from '../lib/run.js';
 import { formatWordTranscript, parseOffset } from '../lib/format.js';
 import { success, failure, withDeadline } from './result.js';
 
-const SOURCE_DESCRIPTION = 'Absolute local file path, Files API name (files/...), https:// URL or gs:// URI';
+function commonFields(config) {
+  return {
+    model: z.string().optional().describe(`Gemini model ID (default: ${config.model})`),
+    thinkingLevel: z
+      .enum(THINKING_LEVELS)
+      .optional()
+      .describe(
+        `Reasoning depth (default: ${config.thinkingLevel}). Use high for multi-step questions about the content.`,
+      ),
+    mimeType: z
+      .string()
+      .optional()
+      .describe('MIME type override; inferred from the file extension when omitted'),
+  };
+}
 
-const common = {
-  model: z.string().optional().describe(`Gemini model ID (default: ${config.model})`),
-  thinkingLevel: z
-    .enum(THINKING_LEVELS)
+function resolutionField(config) {
+  return z
+    .enum(MEDIA_RESOLUTIONS)
     .optional()
     .describe(
-      `Reasoning depth (default: ${config.thinkingLevel}). Use high for multi-step questions about the content.`,
-    ),
-  mimeType: z
-    .string()
-    .optional()
-    .describe('MIME type override; inferred from the file extension when omitted'),
-};
-
-const resolution = z
-  .enum(MEDIA_RESOLUTIONS)
-  .optional()
-  .describe(
-    `Tokens spent per image or video frame (default: ${config.mediaResolution}). ` +
-      'Raise it to read small text or fine detail; lower it for long footage.',
-  );
+      `Tokens spent per image or video frame (default: ${config.mediaResolution}). ` +
+        'Raise it to read small text or fine detail; lower it for long footage.',
+    );
+}
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 
-function generationConfig(thinkingLevel) {
+function generationConfig(config, thinkingLevel) {
   return { thinking_level: thinkingLevel || config.thinkingLevel };
 }
 
@@ -58,23 +60,32 @@ function toDuration(value) {
   return `${seconds}s`;
 }
 
-async function analyze({ kind, source, prompt, model, thinkingLevel, mimeType, decorate }) {
-  const resolved = await resolveSource(kind, source, mimeType);
+async function analyze(ctx, { tool, kind, source, prompt, model, thinkingLevel, mimeType, decorate }) {
+  const { config } = ctx;
+  const resolved = await resolveSource(ctx, kind, source, mimeType);
   try {
     const block = decorate ? decorate(resolved.block) : resolved.block;
     const modelId = model || config.model;
-    const result = await runInteraction({
-      model: modelId,
-      input: [block, { type: 'text', text: prompt }],
-      generation_config: generationConfig(thinkingLevel),
-    });
+    const result = await runInteraction(
+      ctx,
+      {
+        model: modelId,
+        input: [block, { type: 'text', text: prompt }],
+        generation_config: generationConfig(config, thinkingLevel),
+      },
+      { tool },
+    );
     return finalize(result, modelId, [resolved.note]);
   } finally {
     await resolved.cleanup();
   }
 }
 
-export function registerMediaTools(server) {
+export function registerMediaTools(server, ctx) {
+  const { config } = ctx;
+  const SOURCE_DESCRIPTION = sourceDescription(ctx);
+  const common = commonFields(config);
+  const resolution = resolutionField(config);
   server.registerTool(
     'gemini_analyze_video',
     {
@@ -86,7 +97,7 @@ export function registerMediaTools(server) {
         'target specific moments. Agentic processing lets Gemini navigate long videos on demand; static ' +
         'processing samples frames at a fixed rate and is required for clipping (startOffset/endOffset) ' +
         'and custom fps.',
-      inputSchema: {
+      inputSchema: z.object({
         source: z.string().describe(`${SOURCE_DESCRIPTION}, or a public YouTube URL`),
         prompt: z
           .string()
@@ -114,7 +125,7 @@ export function registerMediaTools(server) {
           .describe('Frames sampled per second, up to 24 (static processing; default 1)'),
         resolution,
         ...common,
-      },
+      }),
       annotations: READ_ONLY,
     },
     async (
@@ -132,7 +143,7 @@ export function registerMediaTools(server) {
       },
       extra,
     ) =>
-      withDeadline(extra, 'Gemini is watching the video', async () => {
+      withDeadline(ctx, extra, 'Gemini is watching the video', async () => {
         try {
           const start = toDuration(startOffset);
           const end = toDuration(endOffset);
@@ -142,7 +153,8 @@ export function registerMediaTools(server) {
           }
           const mode = needsStatic ? 'static' : processing || 'agentic';
 
-          return await analyze({
+          return await analyze(ctx, {
+            tool: 'gemini_analyze_video',
             kind: 'video',
             source,
             prompt,
@@ -178,7 +190,7 @@ export function registerMediaTools(server) {
         'music, sound events or speakers, or locate moments (prompts can reference MM:SS). ' +
         'Use this whenever a task requires hearing audio. For a verbatim transcript with speaker labels ' +
         'and word timestamps, use gemini_transcribe_audio instead.',
-      inputSchema: {
+      inputSchema: z.object({
         source: z.string().describe(SOURCE_DESCRIPTION),
         prompt: z
           .string()
@@ -187,13 +199,16 @@ export function registerMediaTools(server) {
           )
           .describe('Question or instruction about the audio'),
         ...common,
-      },
+      }),
       annotations: READ_ONLY,
     },
     async ({ source, prompt, model, thinkingLevel, mimeType }, extra) =>
-      withDeadline(extra, 'Gemini is listening to the audio', async () => {
+      withDeadline(ctx, extra, 'Gemini is listening to the audio', async () => {
         try {
-          return await analyze({ kind: 'audio', source, prompt, model, thinkingLevel, mimeType });
+          return await analyze(ctx, {
+            tool: 'gemini_analyze_audio',
+            kind: 'audio',
+            source, prompt, model, thinkingLevel, mimeType });
         } catch (e) {
           return failure(e);
         }
@@ -210,7 +225,7 @@ export function registerMediaTools(server) {
         'timestamps limit the audio to 30 minutes; without them the limit is 1 hour. customVocabulary ' +
         'and smart mode cannot be combined with speaker labels or timestamps. For a video, extract the ' +
         'audio track first (for example with ffmpeg) or use gemini_analyze_video.',
-      inputSchema: {
+      inputSchema: z.object({
         source: z.string().describe(SOURCE_DESCRIPTION),
         languageCodes: z
           .array(z.string())
@@ -230,14 +245,14 @@ export function registerMediaTools(server) {
           ),
         model: z.string().optional().describe(`Transcription model ID (default: ${config.transcribeModel})`),
         mimeType: common.mimeType,
-      },
+      }),
       annotations: READ_ONLY,
     },
     async (
       { source, languageCodes, speakers, wordTimestamps, mode, customVocabulary, model, mimeType },
       extra,
     ) =>
-      withDeadline(extra, 'Gemini is transcribing the audio', async () => {
+      withDeadline(ctx, extra, 'Gemini is transcribing the audio', async () => {
         try {
           const hasVocabulary = customVocabulary?.length > 0;
           if ((mode === 'smart' || hasVocabulary) && (speakers || wordTimestamps)) {
@@ -258,14 +273,18 @@ export function registerMediaTools(server) {
             transcription.mode = verbatim;
           }
 
-          const resolved = await resolveSource('audio', source, mimeType);
+          const resolved = await resolveSource(ctx, 'audio', source, mimeType);
           try {
             const modelId = model || config.transcribeModel;
-            const result = await runInteraction({
-              model: modelId,
-              input: [resolved.block],
-              generation_config: { transcription_config: transcription },
-            });
+            const result = await runInteraction(
+              ctx,
+              {
+                model: modelId,
+                input: [resolved.block],
+                generation_config: { transcription_config: transcription },
+              },
+              { tool: 'gemini_transcribe_audio' },
+            );
             const structured = formatWordTranscript(result.annotations);
             return finalize({ ...result, text: structured || result.text }, modelId, [resolved.note]);
           } finally {
@@ -284,7 +303,7 @@ export function registerMediaTools(server) {
       description:
         'Ask Gemini about an image file or image URL. Useful for a second opinion, dense text, small ' +
         'details at high or ultra_high resolution, or images outside the current conversation.',
-      inputSchema: {
+      inputSchema: z.object({
         source: z.string().describe(SOURCE_DESCRIPTION),
         prompt: z
           .string()
@@ -292,13 +311,14 @@ export function registerMediaTools(server) {
           .describe('Question or instruction about the image'),
         resolution,
         ...common,
-      },
+      }),
       annotations: READ_ONLY,
     },
     async ({ source, prompt, resolution: res, model, thinkingLevel, mimeType }, extra) =>
-      withDeadline(extra, 'Gemini is inspecting the image', async () => {
+      withDeadline(ctx, extra, 'Gemini is inspecting the image', async () => {
         try {
-          return await analyze({
+          return await analyze(ctx, {
+            tool: 'gemini_analyze_image',
             kind: 'image',
             source,
             prompt,
@@ -320,20 +340,23 @@ export function registerMediaTools(server) {
       description:
         'Ask Gemini about a PDF or CSV, including scanned pages, charts and figures. Suited to large ' +
         'documents that would not fit in the current context.',
-      inputSchema: {
+      inputSchema: z.object({
         source: z.string().describe(SOURCE_DESCRIPTION),
         prompt: z
           .string()
           .default('Summarize this document.')
           .describe('Question or instruction about the document'),
         ...common,
-      },
+      }),
       annotations: READ_ONLY,
     },
     async ({ source, prompt, model, thinkingLevel, mimeType }, extra) =>
-      withDeadline(extra, 'Gemini is reading the document', async () => {
+      withDeadline(ctx, extra, 'Gemini is reading the document', async () => {
         try {
-          return await analyze({ kind: 'document', source, prompt, model, thinkingLevel, mimeType });
+          return await analyze(ctx, {
+            tool: 'gemini_analyze_document',
+            kind: 'document',
+            source, prompt, model, thinkingLevel, mimeType });
         } catch (e) {
           return failure(e);
         }

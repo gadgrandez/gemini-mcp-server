@@ -1,7 +1,4 @@
-import { stat } from 'node:fs/promises';
-import { isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
-import { ai } from '../lib/config.js';
 import { guessMime, uploadFile } from '../lib/sources.js';
 import { success, failure, withDeadline } from './result.js';
 
@@ -18,7 +15,9 @@ function describeFile(file) {
     .join('\n');
 }
 
-export function registerFileTools(server) {
+// Uploading reads a local file, so only the stdio server offers it.
+function registerUploadTool(server, ctx) {
+  const { local } = ctx;
   server.registerTool(
     'gemini_upload_file',
     {
@@ -26,28 +25,25 @@ export function registerFileTools(server) {
       description:
         'Upload a local file to the Gemini Files API once and reuse its name (files/...) as the source ' +
         'for several analysis calls, which avoids re-uploading large videos. Files expire after 48 hours.',
-      inputSchema: {
+      inputSchema: z.object({
         filePath: z.string().describe('Absolute path to the local file'),
         mimeType: z
           .string()
           .optional()
           .describe('MIME type override; inferred from the extension when omitted'),
         displayName: z.string().optional().describe('Display name for the uploaded file'),
-      },
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
     async ({ filePath, mimeType, displayName }, extra) =>
-      withDeadline(extra, 'Uploading to Gemini', async () => {
+      withDeadline(ctx, extra, 'Uploading to Gemini', async () => {
         try {
-          if (!isAbsolute(filePath)) throw new Error('filePath must be an absolute path');
-          const resolved = resolve(filePath);
-          const info = await stat(resolved).catch(() => {
-            throw new Error(`File not found: ${resolved}`);
-          });
-          if (!info.isFile()) throw new Error(`Not a file: ${resolved}`);
+          if (!local.isAbsolute(filePath)) throw new Error('filePath must be an absolute path');
+          const resolved = local.resolve(filePath);
+          await local.statFile(resolved);
           const mime = mimeType || guessMime(resolved);
           if (!mime) throw new Error('Cannot infer the MIME type from the extension; pass mimeType');
-          const file = await uploadFile(resolved, mime, displayName);
+          const file = await uploadFile(ctx, resolved, mime, displayName);
           return success(
             `File uploaded.\n${describeFile(file)}\n\nUse "${file.name}" as the source in the analysis tools.`,
           );
@@ -56,15 +52,24 @@ export function registerFileTools(server) {
         }
       }),
   );
+}
+
+// The Files API tools are local only. A hosted server never uploads files, so
+// listing or deleting would only reach the storage of the host's own API key.
+export function registerFileTools(server, ctx) {
+  const { ai } = ctx;
+  if (!ctx.local) return;
+
+  registerUploadTool(server, ctx);
 
   server.registerTool(
     'gemini_list_files',
     {
       title: 'List files uploaded to Gemini',
       description: 'List files currently stored in the Gemini Files API for this API key.',
-      inputSchema: {
+      inputSchema: z.object({
         pageSize: z.number().int().min(1).max(100).default(20).describe('Maximum number of files to list'),
-      },
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     },
     async ({ pageSize }) => {
@@ -88,12 +93,12 @@ export function registerFileTools(server) {
     {
       title: 'Delete a file from Gemini',
       description: 'Delete a file from the Gemini Files API by its name (files/...).',
-      inputSchema: {
+      inputSchema: z.object({
         fileName: z
           .string()
           .regex(/^files\/[\w-]+$/)
           .describe('File name, e.g. "files/abc123"'),
-      },
+      }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     async ({ fileName }) => {

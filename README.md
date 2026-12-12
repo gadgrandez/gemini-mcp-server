@@ -1,6 +1,6 @@
 # Gemini MCP Server
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server that gives Claude, or any MCP client, the ability to watch video, listen to audio and read documents through the Gemini API. The client sends a file or URL and a question; Gemini processes the media and returns text the client can keep working with. It also exposes Gemini capabilities an MCP client does not have on its own: Google Search and Google Maps grounding, Deep Research reports, multimodal embeddings, Gemini token counts and an independent second opinion.
+A [Model Context Protocol](https://modelcontextprotocol.io) server that gives Claude, or any MCP client, the ability to watch video, listen to audio and read documents through the Gemini API. The client sends a file or URL and a question; Gemini processes the media and returns text the client can keep working with. It also exposes Gemini capabilities an MCP client does not have on its own: Google Search and Google Maps grounding, Deep Research reports, image generation and editing, multimodal embeddings, Gemini token counts and an independent second opinion.
 
 Built on the [`@google/genai`](https://www.npmjs.com/package/@google/genai) SDK and the Gemini Interactions API. Fork of [salviz/gemini-mcp-server](https://github.com/salviz/gemini-mcp-server).
 
@@ -20,10 +20,13 @@ Built on the [`@google/genai`](https://www.npmjs.com/package/@google/genai) SDK 
 | `gemini_count_tokens` | Count input tokens for a prompt and files, to estimate cost before a large analysis. |
 | `gemini_list_models` | List the Gemini models available to the API key. |
 | `gemini_chat` | Ask a Gemini model directly, for a second opinion or review, with optional files as context. |
+| `gemini_generate_image` | Create an image from a description, or edit and combine reference images. Returns the image. |
 | `gemini_upload_file` | Upload a file once and reuse its `files/...` name across several questions. |
 | `gemini_job_status` | Collect the result of a call that returned a job ID because it was still running. |
 | `gemini_list_files` | List files stored in the Files API. |
 | `gemini_delete_file` | Delete a file from the Files API. |
+
+`gemini_upload_file`, `gemini_list_files` and `gemini_delete_file` are offered by the local (stdio) server only; see [Hosted use](#hosted-use).
 
 ### Sources
 
@@ -33,6 +36,8 @@ Every analysis tool takes a `source`:
 - A Files API name such as `files/abc123`, returned by `gemini_upload_file`.
 - An `https://` URL or a `gs://` URI.
 - A public YouTube URL (video only).
+
+Hosted servers accept only `https://` URLs, `gs://` URIs and YouTube URLs.
 
 Supported formats: MP4, MPEG, MOV, AVI, FLV, WebM, WMV and 3GP for video; WAV, MP3, AIFF, AAC, OGG, FLAC, M4A, Opus and WebM for audio; PNG, JPEG, WebP, HEIC, HEIF, GIF, BMP and TIFF for images; PDF and CSV for documents. Other containers, such as MKV, need conversion first (`ffmpeg -i in.mkv -c copy out.mp4`).
 
@@ -55,6 +60,10 @@ Deep Research takes several minutes. `gemini_deep_research` returns the report i
 ### Embeddings
 
 `gemini_embed` returns one vector per item by default, or a single vector for all items with `mode: "aggregate"`. Limits per request: 8,192 tokens, 6 images (PNG, JPEG), 180 seconds of audio (MP3, WAV), 120 seconds of video (MP4, MOV) and one PDF of up to 6 pages. Dimensions range from 128 to 3072 (default 3072). The response shows a preview; `outputPath` saves the full vectors as JSON.
+
+### Image generation
+
+`gemini_generate_image` uses Nano Banana 3 (`gemini-nano-banana-3`) by default and returns the image as MCP image content, followed by any text Gemini wrote. Pass up to 14 `references` to edit an image, combine several, or keep a character or style. `aspectRatio` takes 1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9, 1:4, 4:1, 1:8 or 8:1; without it Gemini follows the references, or makes a square. `imageSize` is `1K` (default), `2K` or `4K`; hosted servers offer 1K and 2K only, since a 4K image is several megabytes in one tool result. The local server also takes `outputPath` to save the image. Images Gemini draws while thinking are not returned. Every image carries Google's SynthID watermark. Nano Banana 3 costs US$0.0336 for a 1K image and US$0.0504 for a 2K one, plus prompt and thinking tokens.
 
 ## Requirements
 
@@ -111,6 +120,7 @@ claude mcp add gemini --scope user -e GEMINI_API_KEY=your-api-key -- node /absol
 | `GEMINI_MODEL` | `gemini-3.8-flash` | Model for video, audio, image and document analysis. `gemini-4-argon` for the most demanding questions. |
 | `GEMINI_TRANSCRIBE_MODEL` | `gemini-3.5-transcribe` | Model for `gemini_transcribe_audio`. |
 | `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-2` | Model for `gemini_embed`. |
+| `GEMINI_IMAGE_MODEL` | `gemini-nano-banana-3` | Model for `gemini_generate_image`. |
 | `GEMINI_RESEARCH_AGENT` | `deep-research-preview-04-2026` | Deep Research agent for `depth: "standard"`. |
 | `GEMINI_RESEARCH_MAX_AGENT` | `deep-research-max-preview-04-2026` | Deep Research agent for `depth: "max"`. |
 | `GEMINI_THINKING_LEVEL` | `low` | `low`, `medium` or `high`. Each call can override it with `thinkingLevel`. |
@@ -125,11 +135,53 @@ Model IDs change as Google releases and retires models; the [Gemini API release 
 
 ## Behavior notes
 
+- The server speaks MCP 2026-07-28 and still serves clients that use the 2025 protocol revisions.
+- Hosted use: see [Hosted use](#hosted-use).
 - Responses stream from the Interactions API, which keeps long video analyses alive without server-side storage.
 - Every tool call returns within the call window (45 seconds by default), which keeps it under client and remote-bridge timeouts such as the 60-second limit when a claude.ai session reaches the server through the Claude desktop app. Work that takes longer keeps running in the server process and the call returns a job ID; `gemini_job_status` returns the result. Jobs are kept in memory for an hour after they finish and are lost if the server restarts.
 - During long calls the server sends MCP progress notifications every 10 seconds.
 - Each response ends with the model used and its token counts.
 - Uploaded files count toward the Files API quota and expire after 48 hours.
+
+## Hosted use
+
+`createHttpHandler({ apiKey, jobs, onUsage })` from the package returns a web-standard `{ fetch }` handler (Cloudflare Workers, Deno, Bun). Give each user their own `createJobStore()` and reuse it across their requests. `createServer` takes the same options.
+
+Without the `local` option, the server reads no local files and never uploads to the Files API, so it also refuses Files API names (`files/...`) and Files API URIs as sources, including Deep Research documents, and does not offer `gemini_upload_file`, `gemini_list_files` or `gemini_delete_file`. Those would only reach the storage of the host's own API key.
+
+### Usage reports
+
+`onUsage(report)` is called once at the end of every unit of work Google bills, so a host that pays with one API key can charge each user for exactly what Google charged. The stdio server does not use it.
+
+```ts
+interface UsageReport {
+  tool: string;              // gemini_chat, gemini_search, gemini_analyze_video, gemini_analyze_audio,
+                             // gemini_transcribe_audio, gemini_analyze_image, gemini_analyze_document,
+                             // gemini_deep_research, gemini_check_research, gemini_embed or
+                             // gemini_generate_image
+  model: string;             // model or agent ID actually used
+  state: 'done' | 'pending';
+  usage?: object;            // Interactions API `usage` as Google returned it (total_input_tokens,
+                             // total_cached_tokens, total_output_tokens, total_thought_tokens,
+                             // total_tool_use_tokens, *_by_modality, grounding_tool_count)
+  embedding?: { modality: string; tokens: number }[]; // gemini_embed input tokens per modality
+  searchQueries: number;     // every Google Search and Maps query Gemini ran, not deduplicated
+  workRef?: string;          // Deep Research interaction ID
+}
+```
+
+- Interactions (chat, search, media and transcription) report `done` when the stream ends, also when it fails; `usage` is omitted when Google returned none. Continuation hops of one call are summed.
+- `gemini_generate_image` reports `done` when its call ends, also when it fails, with the interaction's `usage`; its image tokens are in `usage.output_tokens_by_modality` (modality `image`), which Google bills at the image rate.
+- `gemini_embed` reports `embedding` from the response's `usageMetadata.promptTokenDetails`, lowercased (`text`, `image`, `audio`, `video`, `document`). When only a total is present, it is reported as `text` for text-only requests and as `unspecified` otherwise; with no token counts, `embedding` is omitted.
+- `gemini_deep_research` reports `pending` with the interaction ID as `workRef` when it returns without the report. The first call that sees the research finished (completed or failed), from either research tool, reports `done` with its `usage` and the queries counted from its steps. Later checks by the same user (same job store) report nothing; hosts should still dedupe by `workRef`.
+- Work that outlives its call in a background job reports through the `onUsage` of the request that started it, when it finishes.
+- Validation errors, `gemini_list_models`, `gemini_count_tokens` and `gemini_job_status` report nothing.
+- Errors and rejections from `onUsage` are ignored. It is awaited before the tool result is returned.
+
+## Changes
+
+- Unreleased: `gemini_generate_image` creates and edits images with Nano Banana 3.
+- 4.1.0: `onUsage` usage reports for hosted servers; hosted servers no longer offer the Files API tools or accept Files API sources.
 
 ## Development
 

@@ -1,22 +1,81 @@
-import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
-import { ai, config } from '../lib/config.js';
-import { kindOf, resolveSource } from '../lib/sources.js';
+import { kindOf, resolveSource, sourceDescription } from '../lib/sources.js';
+import { countStepQueries } from '../lib/usage.js';
 import { success, failure, withDeadline, withHeartbeat } from './result.js';
 
-const POLL_MS = Number.parseInt(process.env.GEMINI_RESEARCH_POLL_MS || '', 10) || 10_000;
 const DONE = new Set(['completed', 'incomplete']);
 const FAILED = new Set(['failed', 'cancelled', 'budget_exceeded']);
 
+// Interaction IDs already reported done, per user. Each request may get a fresh
+// server, so the record hangs off the user's job store, which outlives it.
+const reportedDone = new WeakMap();
+const REPORTED_LIMIT = 1000;
+
+function firstDoneReport(ctx, id) {
+  const owner = ctx.jobs ?? ctx;
+  let seen = reportedDone.get(owner);
+  if (!seen) reportedDone.set(owner, (seen = new Set()));
+  if (seen.has(id)) return false;
+  seen.add(id);
+  if (seen.size > REPORTED_LIMIT) seen.delete(seen.values().next().value);
+  return true;
+}
+
+/** Reports a finished (completed or failed) research once per user. */
+async function reportDone(ctx, tool, interaction, agent) {
+  if (!firstDoneReport(ctx, interaction.id)) return;
+  await ctx.reportUsage({
+    tool,
+    model: interaction.agent || agent || 'unknown',
+    state: 'done',
+    usage: interaction.usage,
+    searchQueries: countStepQueries(interaction.steps),
+    workRef: interaction.id,
+  });
+}
+
+/** Reports research that was started and is still running on Google. */
+async function reportPending(ctx, id, agent) {
+  await ctx.reportUsage({
+    tool: 'gemini_deep_research',
+    model: agent,
+    state: 'pending',
+    searchQueries: 0,
+    workRef: id,
+  });
+}
+
+/**
+ * The report's content blocks. Deep Research can write the report across several
+ * model_output steps, with thought steps between them; the report is the last run
+ * of model_output steps, as the SDK defines output_text. Earlier model_output
+ * steps (before searches) are planning, not report.
+ */
+function reportBlocks(interaction) {
+  const steps = interaction.steps || [];
+  const runs = [];
+  let collecting = false;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step.type === 'user_input') break;
+    if (step.type === 'thought') continue;
+    if (step.type !== 'model_output') {
+      if (collecting) break;
+      continue;
+    }
+    collecting = true;
+    runs.unshift(step.content || []);
+  }
+  return runs.flat();
+}
+
 function reportText(interaction) {
-  const outputs = (interaction.steps || []).filter((s) => s.type === 'model_output');
-  const last = outputs.at(-1);
-  const blocks = last?.content || [];
+  const blocks = reportBlocks(interaction);
+  // Text blocks carry their own line breaks and may split mid-paragraph.
   const text = blocks
     .filter((b) => b.type === 'text' && b.text)
     .map((b) => b.text)
-    .join('\n');
+    .join('');
   const citations = new Map();
   for (const block of blocks) {
     for (const a of block.annotations || []) {
@@ -24,31 +83,31 @@ function reportText(interaction) {
     }
   }
   let report = text || interaction.output_text || '';
-  if (citations.size > 0 && !/\n#+\s*(sources|references)\b/i.test(report)) {
+  // Add a source list only when the report has none (as a heading or a bold line).
+  if (citations.size > 0 && !/(^|\n)(#+\s*|\*\*)(sources|references)\b/i.test(report)) {
     report += `\n\n## Sources\n${[...citations].map(([url, title]) => `- [${title}](${url})`).join('\n')}`;
   }
   return report;
 }
 
-async function finish(interaction, outputPath) {
+async function finish(ctx, interaction, outputPath) {
   const report = reportText(interaction);
   if (!report) throw new Error(`Research ${interaction.id} completed without a report`);
   let saved = '';
-  if (outputPath) {
-    if (!isAbsolute(outputPath)) throw new Error('outputPath must be an absolute path');
-    const target = resolve(outputPath);
-    await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, report, 'utf8');
+  if (outputPath && ctx.local) {
+    const target = await ctx.local.writeText(outputPath, report);
     saved = `\n\nSaved report to ${target}`;
   }
   const truncated = interaction.status === 'incomplete' ? '\n\n[Report was truncated.]' : '';
   return success(`Deep research complete (interaction ${interaction.id}).\n\n${report}${truncated}${saved}`);
 }
 
-async function pollUntil(id, deadline) {
+async function pollUntil(ctx, id, deadline) {
+  const { ai, config } = ctx;
   let interaction = await ai.interactions.get(id);
   while (!DONE.has(interaction.status) && !FAILED.has(interaction.status) && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, Math.min(POLL_MS, Math.max(0, deadline - Date.now()))));
+    const pause = Math.min(config.researchPollMs, Math.max(0, deadline - Date.now()));
+    await new Promise((r) => setTimeout(r, pause));
     interaction = await ai.interactions.get(id);
   }
   return interaction;
@@ -67,7 +126,12 @@ function failed(interaction) {
   throw new Error(`Deep research ${interaction.status}${detail && detail !== '{}' ? `: ${detail}` : ''}`);
 }
 
-export function registerResearchTools(server) {
+export function registerResearchTools(server, ctx) {
+  const { ai, config, local } = ctx;
+  const outputPathField = local
+    ? { outputPath: z.string().optional().describe('Absolute path of a Markdown file to save the report to') }
+    : {};
+
   server.registerTool(
     'gemini_deep_research',
     {
@@ -78,7 +142,7 @@ export function registerResearchTools(server) {
         'interaction ID; collect the report with gemini_check_research. Deep Research runs in the ' +
         'background on Google, which requires ' +
         'storing the interaction there regardless of GEMINI_STORE.',
-      inputSchema: {
+      inputSchema: z.object({
         query: z
           .string()
           .describe('The research question, with scope, audience and anything to include or avoid'),
@@ -89,15 +153,13 @@ export function registerResearchTools(server) {
         documents: z
           .array(z.string())
           .optional()
-          .describe(
-            'PDFs or images to research alongside the web: absolute local paths, files/... names, https:// URLs or gs:// URIs',
-          ),
-        outputPath: z.string().optional().describe('Absolute path of a Markdown file to save the report to'),
-      },
+          .describe(`PDFs or images to research alongside the web: ${sourceDescription(ctx)}`),
+        ...outputPathField,
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     },
     async ({ query, depth, documents, outputPath }, extra) =>
-      withDeadline(extra, 'Gemini Deep Research is running', async () => {
+      withDeadline(ctx, extra, 'Gemini Deep Research is running', async () => {
         try {
           const input = [];
           for (const source of documents || []) {
@@ -106,7 +168,7 @@ export function registerResearchTools(server) {
               throw new Error(`Deep Research accepts PDFs and images as documents; got "${source}"`);
             }
             // Uploads must outlive this call because the research runs asynchronously.
-            const { block } = await resolveSource(kind, source, undefined, { keepUpload: true });
+            const { block } = await resolveSource(ctx, kind, source, undefined, { keepUpload: true });
             input.push(block);
           }
           input.push({ type: 'text', text: query });
@@ -127,9 +189,19 @@ export function registerResearchTools(server) {
 
           // Short reports can finish quickly; otherwise hand back the ID within the call window.
           const window = config.syncWaitMs > 0 ? Math.max(0, config.syncWaitMs - 5000) : 60_000;
-          const interaction = await pollUntil(created.id, Date.now() + window);
+          let interaction;
+          try {
+            interaction = await pollUntil(ctx, created.id, Date.now() + window);
+          } catch (e) {
+            // The research keeps running on Google even though polling failed.
+            await reportPending(ctx, created.id, agent);
+            throw e;
+          }
+          const ended = FAILED.has(interaction.status) || DONE.has(interaction.status);
+          if (ended) await reportDone(ctx, 'gemini_deep_research', interaction, agent);
           if (FAILED.has(interaction.status)) failed(interaction);
-          if (DONE.has(interaction.status)) return await finish(interaction, outputPath);
+          if (DONE.has(interaction.status)) return await finish(ctx, interaction, outputPath);
+          await reportPending(ctx, created.id, agent);
           return pending(interaction);
         } catch (e) {
           return failure(e);
@@ -144,7 +216,7 @@ export function registerResearchTools(server) {
       description:
         'Check a Deep Research task started with gemini_deep_research and return the report when it ' +
         'is ready. Call it repeatedly until the report arrives; each call polls for up to waitSeconds.',
-      inputSchema: {
+      inputSchema: z.object({
         interactionId: z.string().describe('Interaction ID returned by gemini_deep_research'),
         waitSeconds: z
           .number()
@@ -155,19 +227,22 @@ export function registerResearchTools(server) {
           .describe(
             'Seconds to keep polling before returning; capped by GEMINI_SYNC_WAIT_SECONDS (0 = check once)',
           ),
-        outputPath: z.string().optional().describe('Absolute path of a Markdown file to save the report to'),
-      },
+        ...outputPathField,
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     },
     async ({ interactionId, waitSeconds, outputPath }, extra) =>
-      withHeartbeat(extra, 'Waiting for Gemini Deep Research', async () => {
+      withHeartbeat(ctx, extra, 'Waiting for Gemini Deep Research', async () => {
         try {
           const requested = waitSeconds * 1000;
           const wait =
             config.syncWaitMs > 0 ? Math.min(requested, Math.max(0, config.syncWaitMs - 2000)) : requested;
-          const interaction = await pollUntil(interactionId, Date.now() + wait);
+          const interaction = await pollUntil(ctx, interactionId, Date.now() + wait);
+          if (FAILED.has(interaction.status) || DONE.has(interaction.status)) {
+            await reportDone(ctx, 'gemini_check_research', interaction);
+          }
           if (FAILED.has(interaction.status)) failed(interaction);
-          if (DONE.has(interaction.status)) return await finish(interaction, outputPath);
+          if (DONE.has(interaction.status)) return await finish(ctx, interaction, outputPath);
           return pending(interaction);
         } catch (e) {
           return failure(e);

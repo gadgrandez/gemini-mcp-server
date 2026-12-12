@@ -4,8 +4,8 @@ import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { startMockGemini } from './mock-gemini.mjs';
 
 const serverPath = fileURLToPath(new URL('../index.js', import.meta.url));
@@ -45,13 +45,15 @@ before(async () => {
   await writeFile(join(dir, 'song.ogg'), Buffer.alloc(512, 7));
   await writeFile(join(dir, 'big.pdf'), Buffer.alloc(2 * 1024 * 1024, 8));
 
-  client = await connectClient({});
+  // The main client negotiates MCP 2026-07-28; the short one opens with the
+  // 2025 initialize handshake, so both protocol eras run the whole suite.
+  client = await connectClient({}, { versionNegotiation: { mode: 'auto' } });
   // A one-second call window exercises the background job path.
   shortClient = await connectClient({ GEMINI_SYNC_WAIT_SECONDS: '1' });
 });
 
-async function connectClient(extraEnv) {
-  const c = new Client({ name: 'test-client', version: '1.0.0' });
+async function connectClient(extraEnv, options) {
+  const c = new Client({ name: 'test-client', version: '1.0.0' }, options);
   await c.connect(
     new StdioClientTransport({
       command: process.execPath,
@@ -79,6 +81,8 @@ after(async () => {
 });
 
 test('exposes the expected tools', async () => {
+  assert.equal(client.getNegotiatedProtocolVersion(), '2026-07-28');
+  assert.equal(shortClient.getNegotiatedProtocolVersion(), '2025-11-25');
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((t) => t.name).sort(), [
     'gemini_analyze_audio',
@@ -91,6 +95,7 @@ test('exposes the expected tools', async () => {
     'gemini_deep_research',
     'gemini_delete_file',
     'gemini_embed',
+    'gemini_generate_image',
     'gemini_job_status',
     'gemini_list_files',
     'gemini_list_models',
@@ -316,7 +321,6 @@ test('long calls send progress notifications', async () => {
   const progress = [];
   const result = await client.callTool(
     { name: 'gemini_analyze_video', arguments: { source: join(dir, 'small.mp4'), prompt: 'SLOW' } },
-    undefined,
     { onprogress: (p) => progress.push(p), resetTimeoutOnProgress: true },
   );
   assert.equal(result.isError, undefined, textOf(result));
@@ -429,10 +433,27 @@ test('deep research: start, then collect the cited report', async () => {
   });
   assert.equal(done.isError, undefined, textOf(done));
   const text = textOf(done);
-  assert.match(text, /Google announced the first TPU in 2016\./);
-  assert.match(text, /## Sources\n- \[TPU paper\]\(https:\/\/example\.com\/tpu\)/);
+  assert.match(
+    text,
+    /# TPU history\n\nGoogle announced the first TPU in 2016\.\n\n## Later generations\n\nTPU v4 followed in 2021\./,
+  );
+  assert.doesNotMatch(text, /Research plan/);
+  assert.match(
+    text,
+    /## Sources\n- \[TPU paper\]\(https:\/\/example\.com\/tpu\)\n- \[TPU v4\]\(https:\/\/example\.com\/v4\)/,
+  );
   assert.equal((text.match(/example\.com\/tpu/g) || []).length, 1);
   assert.match(await readFile(reportPath, 'utf8'), /# TPU history/);
+});
+
+test('deep research: a report with its own source list gets no second one', async () => {
+  const done = await client.callTool({
+    name: 'gemini_check_research',
+    arguments: { interactionId: 'res_listed', waitSeconds: 0 },
+  });
+  const text = textOf(done);
+  assert.match(text, /\*\*Sources:\*\*\n1\. \[example\.com\]/);
+  assert.doesNotMatch(text, /## Sources/);
 });
 
 test('deep research: max depth uses the max agent', async () => {
@@ -522,4 +543,40 @@ test('search: Maps grounding with coordinates', async () => {
   });
   assert.equal(bad.isError, true);
   assert.match(textOf(bad), /require maps=true/);
+});
+
+test('gemini_generate_image returns the final image, not the interim one, and saves it', async () => {
+  const outputPath = join(dir, 'out', 'bird.png');
+  const r = await client.callTool({
+    name: 'gemini_generate_image',
+    arguments: { prompt: 'a hummingbird', aspectRatio: '16:9', references: [join(dir, 'photo.png')], outputPath },
+  });
+  assert.notEqual(r.isError, true, textOf(r));
+  const images = r.content.filter((c) => c.type === 'image');
+  assert.equal(images.length, 1);
+  assert.equal(Buffer.from(images[0].data, 'base64').toString(), 'final-image');
+  assert.equal(images[0].mimeType, 'image/jpeg');
+  assert.match(textOf(r), /Here is your hummingbird/);
+  const saved = join(dir, 'out', 'bird.jpg');
+  assert.match(textOf(r), new RegExp(`Saved to ${saved.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.equal((await readFile(saved)).toString(), 'final-image');
+
+  const body = lastInteraction().body;
+  assert.equal(body.model, 'gemini-nano-banana-3');
+  assert.deepEqual(body.response_format, { type: 'image', mime_type: 'image/jpeg', image_size: '1K', aspect_ratio: '16:9' });
+  assert.equal(body.stream, undefined);
+  assert.equal(body.generation_config, undefined, 'no thinking level or token cap unless asked');
+  assert.equal(body.input[0].type, 'image');
+  assert.equal(body.input[0].mime_type, 'image/png');
+  assert.deepEqual(body.input.at(-1), { type: 'text', text: 'a hummingbird' });
+});
+
+test('gemini_generate_image fails when Gemini returns no image', async () => {
+  const r = await client.callTool({ name: 'gemini_generate_image', arguments: { prompt: 'NOIMAGE please', imageSize: '4K', thinkingLevel: 'high' } });
+  assert.equal(r.isError, true);
+  assert.match(textOf(r), /returned no image \(status "completed"; steps: thought\[image:data\] model_output\[text\]; output_image: absent\)/);
+  assert.match(textOf(r), /Here is your hummingbird/);
+  const body = lastInteraction().body;
+  assert.equal(body.response_format.image_size, '4K');
+  assert.deepEqual(body.generation_config, { thinking_level: 'high' });
 });

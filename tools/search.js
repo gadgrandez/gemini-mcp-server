@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { config, THINKING_LEVELS } from '../lib/config.js';
+import { THINKING_LEVELS } from '../lib/config.js';
 import { runInteraction, usageLine } from '../lib/run.js';
 import { success, failure, withDeadline } from './result.js';
 
@@ -46,7 +46,8 @@ function sourceLines(annotations) {
   };
 }
 
-export function registerSearchTools(server) {
+export function registerSearchTools(server, ctx) {
+  const { config } = ctx;
   server.registerTool(
     'gemini_search',
     {
@@ -58,7 +59,7 @@ export function registerSearchTools(server) {
         'recent topics. Set maps=true for places, businesses, addresses or routes, with optional coordinates to ' +
         'bias results. Each call can run several billable Google searches. Show the answer to the user together ' +
         'with its sources and search suggestions, without altering the grounded answer.',
-      inputSchema: {
+      inputSchema: z.object({
         query: z.string().describe('The question to answer, phrased as the user would search for it'),
         maps: z
           .boolean()
@@ -81,11 +82,11 @@ export function registerSearchTools(server) {
           .enum(THINKING_LEVELS)
           .optional()
           .describe(`Reasoning depth (default: ${config.thinkingLevel})`),
-      },
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     },
     async ({ query, maps, latitude, longitude, model, thinkingLevel }, extra) =>
-      withDeadline(extra, 'Gemini is searching Google', async () => {
+      withDeadline(ctx, extra, 'Gemini is searching Google', async () => {
         try {
           if ((latitude === undefined) !== (longitude === undefined)) {
             throw new Error('Pass latitude and longitude together');
@@ -103,12 +104,16 @@ export function registerSearchTools(server) {
           }
 
           const modelId = model || config.model;
-          const result = await runInteraction({
-            model: modelId,
-            input: [{ type: 'text', text: query }],
-            tools,
-            generation_config: { thinking_level: thinkingLevel || config.thinkingLevel },
-          });
+          const result = await runInteraction(
+            ctx,
+            {
+              model: modelId,
+              input: [{ type: 'text', text: query }],
+              tools,
+              generation_config: { thinking_level: thinkingLevel || config.thinkingLevel },
+            },
+            { tool: 'gemini_search' },
+          );
 
           const { web, places } = sourceLines(result.annotations);
           const suggestions = suggestionLinks(result.searchSuggestions, result.searchQueries);
