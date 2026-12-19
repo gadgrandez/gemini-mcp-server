@@ -138,7 +138,7 @@ Model IDs change as Google releases and retires models; the [Gemini API release 
 - The server speaks MCP 2026-07-28 and still serves clients that use the 2025 protocol revisions.
 - Hosted use: see [Hosted use](#hosted-use).
 - Responses stream from the Interactions API, which keeps long video analyses alive without server-side storage.
-- Every tool call returns within the call window (45 seconds by default), which keeps it under client and remote-bridge timeouts such as the 60-second limit when a claude.ai session reaches the server through the Claude desktop app. Work that takes longer keeps running in the server process and the call returns a job ID; `gemini_job_status` returns the result. Jobs are kept in memory for an hour after they finish and are lost if the server restarts.
+- Every tool call returns within the call window (45 seconds by default), which keeps it under client and remote-bridge timeouts such as the 60-second limit when a claude.ai session reaches the server through the Claude desktop app. Work that takes longer keeps running in the server process and the call returns a job ID; `gemini_job_status` returns the result. Results are kept in memory for up to an hour after the job finishes and are lost if the server restarts.
 - During long calls the server sends MCP progress notifications every 10 seconds.
 - Each response ends with the model used and its token counts.
 - Uploaded files count toward the Files API quota and expire after 48 hours.
@@ -146,6 +146,8 @@ Model IDs change as Google releases and retires models; the [Gemini API release 
 ## Hosted use
 
 `createHttpHandler({ apiKey, jobs, onUsage })` from the package returns a web-standard `{ fetch }` handler (Cloudflare Workers, Deno, Bun). Give each user their own `createJobStore()` and reuse it across their requests. `createServer` takes the same options.
+
+`createJobStore()` keeps results in memory, so they are lost when the platform restarts or unloads the process. A host can pass its own store instead, for example one that writes to a database: see `JobStore` in `lib/jobs.js`. Its `get` may be asynchronous, and its optional `handOver(job)` is called before a tool call returns a job ID, so it only has to store results that someone will collect.
 
 Without the `local` option, the server reads no local files and never uploads to the Files API, so it also refuses Files API names (`files/...`) and Files API URIs as sources, including Deep Research documents, and does not offer `gemini_upload_file`, `gemini_list_files` or `gemini_delete_file`. Those would only reach the storage of the host's own API key.
 

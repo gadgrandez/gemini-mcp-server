@@ -488,6 +488,7 @@ test('long calls return a job ID and the result arrives through gemini_job_statu
   const unknown = await shortClient.callTool({ name: 'gemini_job_status', arguments: { jobId: 'job_nope' } });
   assert.equal(unknown.isError, true);
   assert.match(textOf(unknown), /Unknown job job_nope/);
+  assert.match(textOf(unknown), /in the memory of the MCP server for up to an hour/);
 });
 
 test('job errors surface through gemini_job_status', async () => {

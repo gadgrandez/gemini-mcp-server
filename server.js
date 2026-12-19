@@ -70,8 +70,8 @@ function instructions(local) {
  * @param {object} [options.local] Local file access (lib/local-files.js). Omit it on hosted
  *   servers: local paths and Files API names are then rejected, no tool reads or writes files,
  *   and gemini_list_files and gemini_delete_file are not offered.
- * @param {ReturnType<typeof createJobStore>} [options.jobs] Job store shared by the user's
- *   requests; a new, private store when omitted.
+ * @param {import('./lib/jobs.js').JobStore} [options.jobs] Job store shared by the user's
+ *   requests; a new, private store in memory when omitted.
  * @param {(report: UsageReport) => void | Promise<void>} [options.onUsage] Called once at the end
  *   of every unit of work billed by Google, including failed work and work that finishes in a
  *   background job after its call returned. Deep Research reports 'pending' when it returns

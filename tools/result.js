@@ -62,18 +62,20 @@ function finishedResult(job) {
 export async function withDeadline(ctx, extra, label, fn) {
   const job = ctx.jobs.start(label, fn);
   const done = await withHeartbeat(ctx, extra, label, () => waitForJob(job, ctx.config.syncWaitMs));
-  return done ? finishedResult(job) : pendingResult(job);
+  if (done) return finishedResult(job);
+  await ctx.jobs.handOver?.(job);
+  return pendingResult(job);
 }
 
 /** Waits up to waitMs (capped by GEMINI_SYNC_WAIT_SECONDS) for an existing job. */
 export async function jobStatus(ctx, extra, jobId, waitMs) {
   const { config } = ctx;
-  const job = ctx.jobs.get(jobId);
+  const job = await ctx.jobs.get(jobId);
   if (!job) {
+    const { retention } = ctx.jobs;
     return failure(
       new Error(
-        `Unknown job ${jobId}. Jobs belong to the account that started them and are kept for an hour ` +
-          'after they finish; a restart of the MCP server discards them.',
+        `Unknown job ${jobId}. Jobs belong to the account that started them.${retention ? ` ${retention}` : ''}`,
       ),
     );
   }

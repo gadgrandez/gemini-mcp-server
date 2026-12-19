@@ -125,6 +125,33 @@ test('jobs outlive the request that started them and stay with their user', asyn
   await again.close();
 });
 
+test('a host can keep jobs in a store of its own', async () => {
+  const memory = createJobStore();
+  const handedOver = [];
+  const u = user('key-a', { GEMINI_SYNC_WAIT_SECONDS: '1' });
+  u.jobs = {
+    retention: 'Results are kept in a drawer.',
+    start: (label, fn) => memory.start(label, fn),
+    handOver: async (job) => void handedOver.push(job.id),
+    get: async (id) => memory.get(id),
+  };
+  const client = await connect(u);
+  const collect = (jobId) => client.callTool({ name: 'gemini_job_status', arguments: { jobId, waitSeconds: 5 } });
+
+  await client.callTool({ name: 'gemini_chat', arguments: { prompt: 'hola' } });
+  assert.deepEqual(handedOver, [], 'a call that answers in time hands nothing over');
+
+  const started = await client.callTool({
+    name: 'gemini_analyze_video',
+    arguments: { source: 'https://example.com/clip.mp4', prompt: 'SLOW' },
+  });
+  const jobId = textOf(started).match(/Job ID: (job_\w+)/)?.[1];
+  assert.deepEqual(handedOver, [jobId]);
+  assert.match(textOf(await collect(jobId)), /A cat jumps/);
+  assert.match(textOf(await collect('job_nope')), /Unknown job job_nope\..* Results are kept in a drawer\.$/);
+  await client.close();
+});
+
 test('embeddings can return the full vectors inline', async () => {
   const client = await connect(user('key-a'));
   const r = await client.callTool({
