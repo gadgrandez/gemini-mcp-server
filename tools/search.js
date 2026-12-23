@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { modelDescription } from '../lib/models.js';
 import { THINKING_LEVELS } from '../lib/config.js';
 import { runInteraction, usageLine } from '../lib/run.js';
 import { success, failure, withDeadline } from './result.js';
@@ -77,7 +78,7 @@ export function registerSearchTools(server, ctx) {
           .max(180)
           .optional()
           .describe('Longitude to bias Maps results (with maps=true)'),
-        model: z.string().optional().describe(`Gemini model ID (default: ${config.model})`),
+        model: z.string().optional().describe(modelDescription(ctx, 'gemini_search', 'Gemini model ID', config.model)),
         thinkingLevel: z
           .enum(THINKING_LEVELS)
           .optional()

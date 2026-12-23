@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { kindOf, resolveSource, sourceDescription } from '../lib/sources.js';
+import { MIME_BY_KIND, resolveSource, sourceDescription, sourceType } from '../lib/sources.js';
 import { countStepQueries } from '../lib/usage.js';
 import { success, failure, withDeadline, withHeartbeat } from './result.js';
 
@@ -163,12 +163,15 @@ export function registerResearchTools(server, ctx) {
         try {
           const input = [];
           for (const source of documents || []) {
-            const kind = /^files\//.test(source) ? 'document' : kindOf(source);
+            const { kind, mimeType } = await sourceType(ctx, source, {
+              accepts: (e) => ['document', 'image'].some((k) => MIME_BY_KIND[k][e]),
+              formats: 'a PDF or an image',
+            });
             if (kind !== 'document' && kind !== 'image') {
               throw new Error(`Deep Research accepts PDFs and images as documents; got "${source}"`);
             }
             // Uploads must outlive this call because the research runs asynchronously.
-            const { block } = await resolveSource(ctx, kind, source, undefined, { keepUpload: true });
+            const { block } = await resolveSource(ctx, kind, source, mimeType, { keepUpload: true });
             input.push(block);
           }
           input.push({ type: 'text', text: query });

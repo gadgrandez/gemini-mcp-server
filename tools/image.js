@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { resolveSource, sourceDescription } from '../lib/sources.js';
+import { modelDescription } from '../lib/models.js';
 import { usageLine } from '../lib/run.js';
 import { failure, withDeadline } from './result.js';
 
@@ -80,7 +81,10 @@ export function registerImageTools(server, ctx) {
           .enum(IMAGE_THINKING_LEVELS)
           .optional()
           .describe('How much Gemini plans the image before drawing it (default: the model’s own)'),
-        model: z.string().optional().describe(`Gemini image model ID (default: ${config.imageModel})`),
+        model: z
+          .string()
+          .optional()
+          .describe(modelDescription(ctx, 'gemini_generate_image', 'Gemini image model ID', config.imageModel)),
         ...(local
           ? {
               outputPath: z

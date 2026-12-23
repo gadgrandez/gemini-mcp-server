@@ -4,10 +4,12 @@ import { resolveSource, sourceDescription } from '../lib/sources.js';
 import { runInteraction, usageLine } from '../lib/run.js';
 import { formatWordTranscript, parseOffset } from '../lib/format.js';
 import { success, failure, withDeadline } from './result.js';
+import { modelDescription } from '../lib/models.js';
 
-function commonFields(config) {
+function commonFields(ctx, tool) {
+  const { config } = ctx;
   return {
-    model: z.string().optional().describe(`Gemini model ID (default: ${config.model})`),
+    model: z.string().optional().describe(modelDescription(ctx, tool, 'Gemini model ID', config.model)),
     thinkingLevel: z
       .enum(THINKING_LEVELS)
       .optional()
@@ -17,7 +19,7 @@ function commonFields(config) {
     mimeType: z
       .string()
       .optional()
-      .describe('MIME type override; inferred from the file extension when omitted'),
+      .describe('MIME type override; when omitted, inferred from the file extension, or from the file itself when a link has none'),
   };
 }
 
@@ -84,7 +86,6 @@ async function analyze(ctx, { tool, kind, source, prompt, model, thinkingLevel, 
 export function registerMediaTools(server, ctx) {
   const { config } = ctx;
   const SOURCE_DESCRIPTION = sourceDescription(ctx);
-  const common = commonFields(config);
   const resolution = resolutionField(config);
   server.registerTool(
     'gemini_analyze_video',
@@ -124,7 +125,7 @@ export function registerMediaTools(server, ctx) {
           .optional()
           .describe('Frames sampled per second, up to 24 (static processing; default 1)'),
         resolution,
-        ...common,
+        ...commonFields(ctx, 'gemini_analyze_video'),
       }),
       annotations: READ_ONLY,
     },
@@ -198,7 +199,7 @@ export function registerMediaTools(server, ctx) {
             'Describe this audio: what is said (summarized, with MM:SS timestamps), who speaks, and any notable sounds or music.',
           )
           .describe('Question or instruction about the audio'),
-        ...common,
+        ...commonFields(ctx, 'gemini_analyze_audio'),
       }),
       annotations: READ_ONLY,
     },
@@ -243,8 +244,11 @@ export function registerMediaTools(server, ctx) {
           .describe(
             'Names or terms to bias recognition toward (requires speakers=false and wordTimestamps=false)',
           ),
-        model: z.string().optional().describe(`Transcription model ID (default: ${config.transcribeModel})`),
-        mimeType: common.mimeType,
+        model: z
+          .string()
+          .optional()
+          .describe(modelDescription(ctx, 'gemini_transcribe_audio', 'Transcription model ID', config.transcribeModel)),
+        mimeType: commonFields(ctx, 'gemini_transcribe_audio').mimeType,
       }),
       annotations: READ_ONLY,
     },
@@ -310,7 +314,7 @@ export function registerMediaTools(server, ctx) {
           .default('Describe this image in detail.')
           .describe('Question or instruction about the image'),
         resolution,
-        ...common,
+        ...commonFields(ctx, 'gemini_analyze_image'),
       }),
       annotations: READ_ONLY,
     },
@@ -346,7 +350,7 @@ export function registerMediaTools(server, ctx) {
           .string()
           .default('Summarize this document.')
           .describe('Question or instruction about the document'),
-        ...common,
+        ...commonFields(ctx, 'gemini_analyze_document'),
       }),
       annotations: READ_ONLY,
     },

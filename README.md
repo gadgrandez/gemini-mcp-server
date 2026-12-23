@@ -18,7 +18,7 @@ Built on the [`@google/genai`](https://www.npmjs.com/package/@google/genai) SDK 
 | `gemini_search` | Answer with Google Search grounding, returning sources and Google's search suggestions. `maps: true` adds Google Maps grounding for places. |
 | `gemini_embed` | Embeddings with `gemini-embedding-2` for text, images, audio, video and PDFs in one vector space. |
 | `gemini_count_tokens` | Count input tokens for a prompt and files, to estimate cost before a large analysis. |
-| `gemini_list_models` | List the Gemini models available to the API key. |
+| `gemini_list_models` | List the Gemini models available to the API key, or those the host offers. |
 | `gemini_chat` | Ask a Gemini model directly, for a second opinion or review, with optional files as context. |
 | `gemini_generate_image` | Create an image from a description, or edit and combine reference images. Returns the image. |
 | `gemini_upload_file` | Upload a file once and reuse its `files/...` name across several questions. |
@@ -38,6 +38,8 @@ Every analysis tool takes a `source`:
 - A public YouTube URL (video only).
 
 Hosted servers accept only `https://` URLs, `gs://` URIs and YouTube URLs.
+
+The type of a file comes from `mimeType` when given, else from the extension. A link whose name has no known extension, such as `https://picsum.photos/200`, is opened to find it: a `GET` for its first 4 KB (never `HEAD`, which some sites refuse), read from the file's first bytes, else its `Content-Type`, else the file name in its `Content-Disposition`. A container that holds audio or video, such as WebM or MP4, is audio for the audio tools and video for the video tool. Only public `http` and `https` addresses are opened: never private, loopback, link-local, shared or multicast addresses, local names, or addresses with a user name and password, and each redirect (at most 5) is checked again. The whole check takes at most 5 seconds, sends no credentials or cookies, and never logs or returns the link or its content. A link that opens a web page, such as a file viewer, is refused with a message asking for the file's direct link. `gs://` URIs still need an extension or `mimeType`.
 
 Supported formats: MP4, MPEG, MOV, AVI, FLV, WebM, WMV and 3GP for video; WAV, MP3, AIFF, AAC, OGG, FLAC, M4A, Opus and WebM for audio; PNG, JPEG, WebP, HEIC, HEIF, GIF, BMP and TIFF for images; PDF and CSV for documents. Other containers, such as MKV, need conversion first (`ffmpeg -i in.mkv -c copy out.mp4`).
 
@@ -149,6 +151,8 @@ Model IDs change as Google releases and retires models; the [Gemini API release 
 
 `createJobStore()` keeps results in memory, so they are lost when the platform restarts or unloads the process. A host can pass its own store instead, for example one that writes to a database: see `JobStore` in `lib/jobs.js`. Its `get` may be asynchronous, and its optional `handOver(job)` is called before a tool call returns a job ID, so it only has to store results that someone will collect.
 
+A host that accepts only some models passes `models`, the model IDs each tool accepts, for example `{ gemini_chat: ['gemini-3.8-flash'], gemini_generate_image: ['gemini-nano-banana-3'] }`. Each tool's `model` argument then names them, and `gemini_list_models` lists only them, with the tools each one works with and the token limits Google gives. Tools left out accept any model ID. `refusedHosts` names hosts (and their subdomains) never opened to find a link's type, such as the host's own; `fetch` replaces the global `fetch` used to open them.
+
 Without the `local` option, the server reads no local files and never uploads to the Files API, so it also refuses Files API names (`files/...`) and Files API URIs as sources, including Deep Research documents, and does not offer `gemini_upload_file`, `gemini_list_files` or `gemini_delete_file`. Those would only reach the storage of the host's own API key.
 
 ### Usage reports
@@ -182,7 +186,7 @@ interface UsageReport {
 
 ## Changes
 
-- Unreleased: `gemini_generate_image` creates and edits images with Nano Banana 3.
+- Unreleased: `gemini_generate_image` creates and edits images with Nano Banana 3. Links without a known extension are opened to find their file type. Hosts can limit the models each tool offers (`models`).
 - 4.1.0: `onUsage` usage reports for hosted servers; hosted servers no longer offer the Files API tools or accept Files API sources.
 
 ## Development
