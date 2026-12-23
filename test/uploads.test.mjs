@@ -270,8 +270,8 @@ test('Deep Research keeps the file for its time, since it reads it after its cal
 });
 
 test('refusals: the host’s limit, Google’s full storage and a file over 2 GB', async () => {
-  const refused = await connect({ uploads: uploadStore({ refuse: 'You already have 4 GB waiting.' }) });
-  assert.equal(textOf((await link(refused)).result), 'Error: You already have 4 GB waiting.');
+  const refused = await connect({ uploads: uploadStore({ refuse: 'You already have 2 GB waiting.' }) });
+  assert.equal(textOf((await link(refused)).result), 'Error: You already have 2 GB waiting.');
 
   const store = uploadStore();
   const client = await connect({ uploads: store });
