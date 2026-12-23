@@ -265,15 +265,24 @@ test('deep research reports pending when started and done once when collected', 
   assert.equal(other.reports.length, 1);
 });
 
-test('deep research that finishes within the call window reports done only', async () => {
+test('deep research reports pending as soon as Google gives its id, before waiting for it', async () => {
+  // Polls seen when each report arrived: a restart while it waits must not lose research Google already bills.
   const u = user({ GEMINI_SYNC_WAIT_SECONDS: '10' });
+  const polls = () => mock.requests.filter((r) => r.method === 'GET' && /\/interactions\/res_1$/.test(r.path)).length;
+  const seen = [];
+  u.onUsage = (report) => {
+    seen.push({ state: report.state, polls: polls() });
+    u.reports.push(report);
+  };
+  const before = polls();
   const r = await call(u, 'gemini_deep_research', { query: 'TPU history', depth: 'max' });
   assert.match(textOf(r), /Deep research complete/);
-  assert.equal(u.reports.length, 1);
-  assert.equal(u.reports[0].state, 'done');
-  assert.equal(u.reports[0].tool, 'gemini_deep_research');
-  assert.equal(u.reports[0].model, 'deep-research-max-preview-04-2026');
-  assert.equal(u.reports[0].workRef, 'res_1');
+  assert.deepEqual(seen.map((s) => s.state), ['pending', 'done']);
+  assert.equal(seen[0].polls, before, 'pending reported before the first poll');
+  assert.deepEqual(u.reports.map((x) => [x.tool, x.model, x.workRef]), [
+    ['gemini_deep_research', 'deep-research-max-preview-04-2026', 'res_1'],
+    ['gemini_deep_research', 'deep-research-max-preview-04-2026', 'res_1'],
+  ]);
 });
 
 test('failed deep research reports done with its usage', async () => {

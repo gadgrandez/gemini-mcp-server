@@ -189,22 +189,18 @@ export function registerResearchTools(server, ctx) {
             },
           });
           if (!created?.id) throw new Error('Deep research started without an interaction ID');
+          // Reported before waiting for it: Google bills the research from now on, and a host that restarts while
+          // this call waits must still know whose it is. A later 'done' for the same id counts it once.
+          await reportPending(ctx, created.id, agent);
 
-          // Short reports can finish quickly; otherwise hand back the ID within the call window.
+          // Short reports can finish quickly; otherwise hand back the ID within the call window. If polling fails,
+          // the research keeps running on Google, and it is already reported.
           const window = config.syncWaitMs > 0 ? Math.max(0, config.syncWaitMs - 5000) : 60_000;
-          let interaction;
-          try {
-            interaction = await pollUntil(ctx, created.id, Date.now() + window);
-          } catch (e) {
-            // The research keeps running on Google even though polling failed.
-            await reportPending(ctx, created.id, agent);
-            throw e;
-          }
+          const interaction = await pollUntil(ctx, created.id, Date.now() + window);
           const ended = FAILED.has(interaction.status) || DONE.has(interaction.status);
           if (ended) await reportDone(ctx, 'gemini_deep_research', interaction, agent);
           if (FAILED.has(interaction.status)) failed(interaction);
           if (DONE.has(interaction.status)) return await finish(ctx, interaction, outputPath);
-          await reportPending(ctx, created.id, agent);
           return pending(interaction);
         } catch (e) {
           return failure(e);
