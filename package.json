@@ -20,7 +20,7 @@
   ],
   "scripts": {
     "start": "node index.js",
-    "test": "node --test test/server.test.mjs test/remote.test.mjs test/usage.test.mjs test/links.test.mjs test/images.test.mjs"
+    "test": "node --test test/server.test.mjs test/remote.test.mjs test/usage.test.mjs test/links.test.mjs test/images.test.mjs test/uploads.test.mjs"
   },
   "engines": {
     "node": ">=24"

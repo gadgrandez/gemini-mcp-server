@@ -155,7 +155,9 @@ A host that accepts only some models passes `models`, the model IDs each tool ac
 
 `images` lets the person edit an image `gemini_generate_image` just created, in the same conversation: the host keeps each image for a while and the result gives its ID, such as `image_…`, which `references` (and any other image source) accepts. The image is read from the host's store, never fetched; an unknown, altered or expired ID, or another person's, gets one answer asking to create the image again. It is an object with `save({ data, mimeType })` returning the ID (or `undefined` when it could not keep the image, which is then returned without one), `get(id)`, `isId(text)` and `lifetime`, such as `"one hour"`. Give each person a store of their own. Without it, images come without an ID.
 
-Without the `local` option, the server reads no local files and never uploads to the Files API, so it also refuses Files API names (`files/...`) and Files API URIs as sources, including Deep Research documents, and does not offer `gemini_upload_file`, `gemini_list_files` or `gemini_delete_file`. Those would only reach the storage of the host's own API key.
+`uploads` lets the person upload a large file (up to 2 GB) from their own computer straight to the Files API: `gemini_upload_link` takes the file's size and type, opens a resumable upload under a name the server picks (`files/<32 hex>`), records it in the host's store, and returns that name with a `curl` command for macOS, Linux and Windows whose only blank is the file's path. The bytes never pass through the server, and the link is never stored or logged. The analysis tools then accept that name, by any spelling, only for whoever uploaded it; any other gets the same answer as a name that never existed, without asking Google. The file is deleted after one analysis; a failed analysis keeps it a while to try again, and an unused upload is deleted when the store says it is due (`sweepUploads`, with the person's key, at their next call). It needs an agent that can run commands on that computer, such as Claude Code. See `UploadStore` in `server.js`.
+
+Without the `local` option, the server reads no local files and never uploads to the Files API, so it also refuses Files API names (`files/...`) and Files API URIs as sources, except the person's own uploads when the host passes `uploads`, including Deep Research documents, and does not offer `gemini_upload_file`, `gemini_list_files` or `gemini_delete_file`. Those would only reach the storage of the host's own API key.
 
 ### Usage reports
 
@@ -188,7 +190,7 @@ interface UsageReport {
 
 ## Changes
 
-- Unreleased: `gemini_generate_image` creates and edits images with Nano Banana 3. Links without a known extension are opened to find their file type. Hosts can limit the models each tool offers (`models`), and keep created images so they can be edited by ID (`images`).
+- Unreleased: `gemini_generate_image` creates and edits images with Nano Banana 3. Links without a known extension are opened to find their file type. Hosts can limit the models each tool offers (`models`), keep created images so they can be edited by ID (`images`), and let the person upload large files straight to the Files API (`uploads`, `gemini_upload_link`).
 - 4.1.0: `onUsage` usage reports for hosted servers; hosted servers no longer offer the Files API tools or accept Files API sources.
 
 ## Development

@@ -12,6 +12,7 @@ import { registerSearchTools } from './tools/search.js';
 import { registerImageTools } from './tools/image.js';
 
 export const VERSION = '4.1.0';
+import { deleteDueUploads } from './lib/uploads.js';
 export { createJobStore };
 
 function instructions(local) {
@@ -72,6 +73,21 @@ function instructions(local) {
  */
 
 /**
+ * Where a host keeps whose each uploaded file is, for one person. Names are `files/<32 hex>`, chosen by the server.
+ *
+ * @typedef {object} UploadStore
+ * @property {(file: { name: string, sizeBytes: number, mimeType: string }) => void | Promise<void>} claim Records the
+ *   file before its link is handed out; throws an Error the person can read to refuse it (too many waiting, …).
+ * @property {(name: string) => { mimeType: string, sizeBytes: number } | undefined | Promise<…>} get The person's file,
+ *   or undefined when it is not theirs, never was, or its time has passed.
+ * @property {(name: string, outcome: 'done' | 'failed' | 'kept') => void | Promise<void>} settle An analysis used it:
+ *   done (delete it now), failed (keep it a while to try again) or kept (Deep Research reads it later).
+ * @property {() => string[] | Promise<string[]>} due Names to delete from Google now.
+ * @property {(name: string) => void | Promise<void>} deleted Google no longer has it.
+ * @property {string} lifetime How long an unused upload lasts, for the agent: "2 hours".
+ */
+
+/**
  * Creates a Gemini MCP server bound to one API key. Use it as the factory of
  * createMcpHandler (HTTP) or serveStdio, which may build one instance per
  * request. Running jobs live in `jobs`: pass the same store for every request
@@ -99,11 +115,14 @@ function instructions(local) {
  *   type, besides private and local addresses, which never are: the host's own, for example.
  * @param {typeof fetch} [options.fetch] Opens links whose file type their name does not give; the global fetch
  *   when omitted.
+ * @param {UploadStore} [options.uploads] Hosted servers: lets the person upload a large file from their own computer
+ *   straight to the Files API (gemini_upload_link), and the analysis tools accept it by its name. The store keeps
+ *   whose each file is; the file is deleted after one analysis or when the store says it is due.
  * @param {ImageStore} [options.images] Keeps the images gemini_generate_image creates for a while, so the person can
  *   edit one next: each comes with an ID that references (and any image source) accepts. Without it, images come
  *   without an ID, as before.
  */
-export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage, models, refusedHosts = [], fetch, images } = {}) {
+export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage, models, refusedHosts = [], fetch, images, uploads } = {}) {
   const config = buildConfig(env);
   const ctx = {
     ai: createClient(apiKey, config, baseUrl ?? env.GEMINI_BASE_URL),
@@ -115,6 +134,10 @@ export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJo
     refusedHosts: refusedHosts.map((host) => String(host).toLowerCase()),
     fetch: fetch ?? ((...args) => globalThis.fetch(...args)),
     images,
+    // Hosted servers only: a local one uploads from disk itself.
+    uploads: local ? undefined : uploads,
+    apiKey,
+    baseUrl: baseUrl ?? env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com',
   };
 
   const server = new McpServer(
@@ -131,6 +154,22 @@ export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJo
   registerJobTools(server, ctx);
 
   return server;
+}
+
+/**
+ * Deletes the uploads the host's store says are due (analyzed, failed past their retry time, or never used), with the
+ * person's key. A host calls it with each of their tool calls: no call, no key, and Google deletes them after 48
+ * hours anyway. Never throws.
+ *
+ * @param {{ apiKey: string, baseUrl?: string, env?: Record<string, string|undefined>, uploads: UploadStore }} options
+ */
+export async function sweepUploads({ apiKey, baseUrl, env = {}, uploads }) {
+  try {
+    const config = buildConfig(env);
+    await deleteDueUploads({ ai: createClient(apiKey, config, baseUrl ?? env.GEMINI_BASE_URL), uploads });
+  } catch {
+    // Due files stay due.
+  }
 }
 
 /**

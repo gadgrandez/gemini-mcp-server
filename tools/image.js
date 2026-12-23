@@ -126,6 +126,8 @@ export function registerImageTools(server, ctx) {
     async ({ prompt, references, aspectRatio, imageSize, thinkingLevel, model, outputPath }, extra) =>
       withDeadline(ctx, extra, 'Gemini is creating the image', async () => {
         const resolved = [];
+        // A failed call keeps an uploaded file a while, to try again.
+        let failed = false;
         try {
           for (const source of references || []) resolved.push(await resolveSource(ctx, 'image', source));
           const modelId = model || config.imageModel;
@@ -169,9 +171,10 @@ export function registerImageTools(server, ctx) {
             ],
           };
         } catch (e) {
+          failed = true;
           return failure(e);
         } finally {
-          await Promise.all(resolved.map((r) => r.cleanup()));
+          await Promise.all(resolved.map((r) => r.cleanup(failed)));
         }
       }),
   );

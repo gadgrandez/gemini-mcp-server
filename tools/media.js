@@ -65,6 +65,8 @@ function toDuration(value) {
 async function analyze(ctx, { tool, kind, source, prompt, model, thinkingLevel, mimeType, decorate }) {
   const { config } = ctx;
   const resolved = await resolveSource(ctx, kind, source, mimeType);
+  // A failed analysis keeps an uploaded file a while, to try again.
+  let failed = true;
   try {
     const block = decorate ? decorate(resolved.block) : resolved.block;
     const modelId = model || config.model;
@@ -77,9 +79,11 @@ async function analyze(ctx, { tool, kind, source, prompt, model, thinkingLevel, 
       },
       { tool },
     );
-    return finalize(result, modelId, [resolved.note]);
+    const answer = finalize(result, modelId, [resolved.note]);
+    failed = false;
+    return answer;
   } finally {
-    await resolved.cleanup();
+    await resolved.cleanup(failed);
   }
 }
 
@@ -278,6 +282,7 @@ export function registerMediaTools(server, ctx) {
           }
 
           const resolved = await resolveSource(ctx, 'audio', source, mimeType);
+          let failed = true;
           try {
             const modelId = model || config.transcribeModel;
             const result = await runInteraction(
@@ -290,9 +295,11 @@ export function registerMediaTools(server, ctx) {
               { tool: 'gemini_transcribe_audio' },
             );
             const structured = formatWordTranscript(result.annotations);
-            return finalize({ ...result, text: structured || result.text }, modelId, [resolved.note]);
+            const answer = finalize({ ...result, text: structured || result.text }, modelId, [resolved.note]);
+            failed = false;
+            return answer;
           } finally {
-            await resolved.cleanup();
+            await resolved.cleanup(failed);
           }
         } catch (e) {
           return failure(e);

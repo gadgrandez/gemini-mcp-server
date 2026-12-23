@@ -28,7 +28,7 @@ async function resolveMany(ctx, sources, options) {
     }
     return resolved;
   } catch (e) {
-    await Promise.all(resolved.map((r) => r.cleanup()));
+    await Promise.all(resolved.map((r) => r.cleanup(true)));
     throw e;
   }
 }
@@ -111,6 +111,8 @@ export function registerGeminiTools(server, ctx) {
     async ({ prompt, sources, systemInstruction, model, thinkingLevel }, extra) =>
       withDeadline(ctx, extra, 'Waiting for Gemini', async () => {
         let resolved = [];
+        // A failed call keeps an uploaded file a while, to try again.
+        let failed = false;
         try {
           resolved = await resolveMany(ctx, sources || []);
           const modelId = model || config.model;
@@ -126,9 +128,10 @@ export function registerGeminiTools(server, ctx) {
             result.status === 'incomplete' ? '\n[Output was truncated at the maximum output length.]' : '';
           return success(`${result.text || '(empty response)'}${truncated}\n\n---\n${footer.join('\n')}`);
         } catch (e) {
+          failed = true;
           return failure(e);
         } finally {
-          await Promise.all(resolved.map((r) => r.cleanup()));
+          await Promise.all(resolved.map((r) => r.cleanup(failed)));
         }
       }),
   );
@@ -177,6 +180,8 @@ export function registerGeminiTools(server, ctx) {
     async ({ prompt, sources, model }, extra) =>
       withDeadline(ctx, extra, 'Counting tokens', async () => {
         let resolved = [];
+        // A failed call keeps an uploaded file a while, to try again.
+        let failed = false;
         try {
           if (!prompt && !sources?.length) throw new Error('Provide a prompt, sources, or both');
           resolved = await resolveMany(ctx, sources || []);
@@ -189,9 +194,10 @@ export function registerGeminiTools(server, ctx) {
           });
           return success(`Input tokens (model: ${modelId}): ${result.totalTokens}`);
         } catch (e) {
+          failed = true;
           return failure(e);
         } finally {
-          await Promise.all(resolved.map((r) => r.cleanup()));
+          await Promise.all(resolved.map((r) => r.cleanup(failed)));
         }
       }),
   );
@@ -248,14 +254,22 @@ export function registerGeminiTools(server, ctx) {
     async ({ texts, sources, mode, dimensions, outputPath, full, model }, extra) =>
       withDeadline(ctx, extra, 'Creating embeddings', async () => {
         const resolved = [];
+        // A failed call keeps an uploaded file a while, to try again.
+        let failed = false;
         try {
           const textItems = texts || [];
           const mediaItems = sources || [];
           if (textItems.length + mediaItems.length === 0) throw new Error('Provide texts, sources, or both');
 
           for (const source of mediaItems) {
-            if (/^files\//.test(source)) {
-              resolved.push(await resolveSource(ctx, 'document', source));
+            if (/^files\/|generativelanguage\.googleapis\.com\/(?:.*\/)?files\//i.test(source)) {
+              // A Files API file: on a hosted server, only the person's own upload, of its declared kind.
+              const { kind } = await sourceType(ctx, source);
+              const file = await resolveSource(ctx, kind, source);
+              resolved.push(file);
+              if (!ctx.local && !Object.values(EMBEDDING_MIME).includes(file.block.mime_type)) {
+                throw new Error(`That file is not a format gemini-embedding-2 accepts (${Object.keys(EMBEDDING_MIME).join(', ')})`);
+              }
               continue;
             }
             if (isImageId(ctx, source)) {
@@ -335,9 +349,10 @@ export function registerGeminiTools(server, ctx) {
             `${items.length} embedding(s), ${items[0].values.length} dimensions (model: ${modelId}):\n${preview}${saved}`,
           );
         } catch (e) {
+          failed = true;
           return failure(e);
         } finally {
-          await Promise.all(resolved.map((r) => r.cleanup()));
+          await Promise.all(resolved.map((r) => r.cleanup(failed)));
         }
       }),
   );

@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { guessMime, uploadFile } from '../lib/sources.js';
+import { MIME_BY_KIND, guessMime, uploadFile } from '../lib/sources.js';
+import { MAX_UPLOAD_BYTES, createUploadLink } from '../lib/uploads.js';
 import { success, failure, withDeadline } from './result.js';
 
 function describeFile(file) {
@@ -54,11 +55,54 @@ function registerUploadTool(server, ctx) {
   );
 }
 
+/** Every MIME type the analysis tools accept, once each. */
+const UPLOAD_TYPES = [...new Set(Object.values(MIME_BY_KIND).flatMap((byExtension) => Object.values(byExtension)))];
+
+// Hosted servers whose host keeps the person's uploads (createServer's `uploads`): the file goes from the person's
+// computer straight to Google, never through this server.
+function registerUploadLinkTool(server, ctx) {
+  server.registerTool(
+    'gemini_upload_link',
+    {
+      title: 'Get a link to upload a large file to Gemini',
+      description:
+        'Get a link and a command to upload a file of up to 2 GB from the user’s computer straight to Gemini, then ' +
+        'analyze it by passing the returned name (files/...) as the source of gemini_analyze_video, ' +
+        'gemini_analyze_audio, gemini_analyze_image or gemini_analyze_document. Use it for files too large to ' +
+        'pass otherwise. It needs an agent that can run commands in a terminal on that computer, such as Claude ' +
+        'Code: the Claude chat apps usually cannot reach the link, so do not offer it there. Give the file’s exact ' +
+        `size in bytes and its type. The file is deleted after one analysis, or ${ctx.uploads.lifetime} after the ` +
+        'link if it is never analyzed, and only whoever uploaded it can use it.',
+      inputSchema: z.object({
+        sizeBytes: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_UPLOAD_BYTES)
+          .describe('The file’s exact size in bytes (for example from `wc -c < file` or `(Get-Item file).Length`), up to 2 GB'),
+        mimeType: z.enum(UPLOAD_TYPES).describe('The file’s MIME type'),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    // Not a job: the link must never be stored, and a job keeps its result.
+    async ({ sizeBytes, mimeType }) => {
+      try {
+        return success(await createUploadLink(ctx, { sizeBytes, mimeType }));
+      } catch (e) {
+        return failure(e);
+      }
+    },
+  );
+}
+
 // The Files API tools are local only. A hosted server never uploads files, so
 // listing or deleting would only reach the storage of the host's own API key.
 export function registerFileTools(server, ctx) {
   const { ai } = ctx;
-  if (!ctx.local) return;
+  if (!ctx.local) {
+    if (ctx.uploads) registerUploadLinkTool(server, ctx);
+    return;
+  }
 
   registerUploadTool(server, ctx);
 
