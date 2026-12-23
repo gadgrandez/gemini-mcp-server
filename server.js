@@ -110,8 +110,8 @@ function instructions(local) {
  *   requests; a new, private store in memory when omitted.
  * @param {(report: UsageReport) => void | Promise<void>} [options.onUsage] Called once at the end
  *   of every unit of work billed by Google, including failed work and work that finishes in a
- *   background job after its call returned. Deep Research reports 'pending' when it returns
- *   without the report and 'done' when a call observes it finished. Calls that never reach
+ *   background job after its call returned. Deep Research reports 'pending' as soon as Google
+ *   returns its ID, before waiting for it, and 'done' when a call observes it finished. Calls that never reach
  *   Google report nothing. Errors and rejections from onUsage are ignored; it is awaited
  *   before the tool result is returned.
  * @param {Record<string, string[]>} [options.models] Model IDs each tool accepts, by tool name, for hosts that
