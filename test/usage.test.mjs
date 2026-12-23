@@ -175,7 +175,26 @@ test('an agentic video reports Google’s usage unchanged, and its footer counts
   const u = user();
   const r = await call(u, 'gemini_analyze_video', { source: 'https://www.youtube.com/watch?v=abc', prompt: 'AGENTIC' });
   assert.deepEqual(u.reports, [AGENTIC_REPORT]);
-  assert.match(textOf(r), /\n---\nmodel: gemini-3\.8-flash \| input tokens: 36 \| output tokens: 440 \| thinking tokens: 3280$/);
+  assert.match(textOf(r), /\n---\nmodel: gemini-3\.8-flash \| input tokens: 4672 \(4636 of them loaded from the media while answering\) \| output tokens: 440 \| thinking tokens: 3280$/);
+});
+
+test('collected later with gemini_job_status, the same video has the same footer and the same report', async () => {
+  const u = user({ GEMINI_SYNC_WAIT_SECONDS: '1' });
+  const client = await connect(u);
+  try {
+    const started = await client.callTool({ name: 'gemini_analyze_video', arguments: { source: 'https://www.youtube.com/watch?v=abc', prompt: 'SLOW AGENTIC' } });
+    const jobId = textOf(started).match(/Job ID: (\S+)/)?.[1];
+    assert.ok(jobId, textOf(started));
+    let collected;
+    for (let i = 0; i < 20 && !collected; i++) {
+      const r = await client.callTool({ name: 'gemini_job_status', arguments: { jobId, waitSeconds: 1 } });
+      if (!/^Still running/.test(textOf(r))) collected = r;
+    }
+    assert.match(textOf(collected), /input tokens: 4672 \(4636 of them loaded from the media while answering\)/);
+    assert.deepEqual(u.reports, [AGENTIC_REPORT]);
+  } finally {
+    await client.close();
+  }
 });
 
 test('embeddings report their input tokens per modality', async () => {
