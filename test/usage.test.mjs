@@ -151,6 +151,33 @@ test('continuation hops of one streamed call are summed', async () => {
   });
 });
 
+// What the host charges for: this report must stay exactly as Google's usage, whatever the text the person reads.
+const AGENTIC_REPORT = {
+  tool: 'gemini_analyze_video',
+  model: 'gemini-3.8-flash',
+  state: 'done',
+  usage: {
+    total_input_tokens: 36,
+    total_cached_tokens: 0,
+    total_output_tokens: 440,
+    total_thought_tokens: 3280,
+    total_tool_use_tokens: 4636,
+    input_tokens_by_modality: [{ modality: 'text', tokens: 36 }],
+    tool_use_tokens_by_modality: [
+      { modality: 'video', tokens: 4500 },
+      { modality: 'audio', tokens: 136 },
+    ],
+  },
+  searchQueries: 0,
+};
+
+test('an agentic video reports Google’s usage unchanged, and its footer counts the video among the input', async () => {
+  const u = user();
+  const r = await call(u, 'gemini_analyze_video', { source: 'https://www.youtube.com/watch?v=abc', prompt: 'AGENTIC' });
+  assert.deepEqual(u.reports, [AGENTIC_REPORT]);
+  assert.match(textOf(r), /\n---\nmodel: gemini-3\.8-flash \| input tokens: 36 \| output tokens: 440 \| thinking tokens: 3280$/);
+});
+
 test('embeddings report their input tokens per modality', async () => {
   const u = user();
   await call(u, 'gemini_embed', { texts: ['uno', 'dos'] });
