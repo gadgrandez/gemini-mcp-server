@@ -184,7 +184,7 @@ export function registerGeminiTools(server, ctx) {
         let failed = false;
         try {
           if (!prompt && !sources?.length) throw new Error('Provide a prompt, sources, or both');
-          resolved = await resolveMany(ctx, sources || []);
+          resolved = await resolveMany(ctx, sources || [], { peekUpload: true });
           const parts = resolved.map((r) => toPart(r.block));
           if (prompt) parts.push({ text: prompt });
           const modelId = model || config.model;

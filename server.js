@@ -80,10 +80,13 @@ function instructions(local) {
  *   file before its link is handed out; throws an Error the person can read to refuse it (too many waiting).
  * @property {(name: string) => { mimeType: string, sizeBytes: number } | undefined | Promise<{ mimeType: string, sizeBytes: number } | undefined>} get The person's file,
  *   or undefined when it is not theirs, never was, or its time has passed.
- * @property {(name: string, outcome: 'done' | 'failed' | 'kept') => void | Promise<void>} settle An analysis used it:
- *   done (delete it now), failed (keep it a while to try again) or kept (Deep Research reads it later).
+ * @property {(name: string, outcome: 'using' | 'done' | 'failed' | 'kept') => void | Promise<void>} settle An analysis
+ *   took it (using: not due while it runs, up to the longest analysis), ended (done: delete it now; failed: keep it a
+ *   while to try again) or Deep Research reads it later (kept).
  * @property {() => string[] | Promise<string[]>} due Names to delete from Google now.
- * @property {(name: string) => void | Promise<void>} deleted Google no longer has it.
+ * @property {(name: string, info?: { missing: true }) => void | Promise<void>} deleted Google no longer has it: deleted
+ *   now, or `missing` when Google had no such file (never uploaded, or gone). A link nobody used may still be used, so
+ *   a host may keep such a name due, to look again later.
  * @property {string} lifetime How long an unused upload lasts, for the agent: "2 hours".
  */
 

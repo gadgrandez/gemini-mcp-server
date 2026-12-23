@@ -68,11 +68,12 @@ function registerUploadLinkTool(server, ctx) {
       description:
         'Get a link and a command to upload a file of up to 2 GB from the user’s computer straight to Gemini, then ' +
         'analyze it by passing the returned name (files/...) as the source of gemini_analyze_video, ' +
-        'gemini_analyze_audio, gemini_analyze_image or gemini_analyze_document. Use it for files too large to ' +
-        'pass otherwise. It needs an agent that can run commands in a terminal on that computer, such as Claude ' +
-        'Code: the Claude chat apps usually cannot reach the link, so do not offer it there. Give the file’s exact ' +
-        `size in bytes and its type. The file is deleted after one analysis, or ${ctx.uploads.lifetime} after the ` +
-        'link if it is never analyzed, and only whoever uploaded it can use it.',
+        'gemini_analyze_audio, gemini_transcribe_audio, gemini_analyze_image or gemini_analyze_document. Use it for ' +
+        'files too large to pass otherwise. It needs an agent that can run commands in a terminal on that computer, ' +
+        'such as Claude Code: the Claude chat apps usually cannot reach the link, so do not offer it there. Give the ' +
+        'file’s exact size in bytes and its type. Only whoever uploaded the file can use it, for one analysis, after ' +
+        'which it is deleted; gemini_count_tokens can estimate its cost without using it up. One never analyzed is ' +
+        `deleted at the next request after ${ctx.uploads.lifetime}, and by Google 48 hours after the upload at the latest.`,
       inputSchema: z.object({
         sizeBytes: z
           .number()

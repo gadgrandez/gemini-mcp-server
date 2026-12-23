@@ -29,18 +29,23 @@ function uploadStore({ refuse } = {}) {
     lifetime: '2 hours',
     claim({ name, sizeBytes, mimeType }) {
       if (refuse) throw new Error(refuse);
-      files.set(name, { sizeBytes, mimeType, deleteAfter: clock.now + 2 * HOUR });
+      files.set(name, { sizeBytes, mimeType, deleteAfter: clock.now + 2 * HOUR, used: false });
     },
     get(name) {
       const f = files.get(name);
-      return f && f.deleteAfter > clock.now ? { mimeType: f.mimeType, sizeBytes: f.sizeBytes } : undefined;
+      return f && !f.lingering && f.deleteAfter > clock.now ? { mimeType: f.mimeType, sizeBytes: f.sizeBytes } : undefined;
     },
     settle(name, outcome) {
       const f = files.get(name);
-      if (f) f.deleteAfter = clock.now + { done: 0, failed: HOUR, kept: 2 * HOUR }[outcome];
+      if (f) Object.assign(f, { used: true, deleteAfter: clock.now + { using: HOUR / 2, done: 0, failed: HOUR, kept: 2 * HOUR }[outcome] });
     },
     due: () => [...files].filter(([, f]) => f.deleteAfter <= clock.now).map(([name]) => name),
-    deleted: (name) => void files.delete(name),
+    // A link nobody used may still be used: its name stays due, looked at again an hour later.
+    deleted: (name, info) => {
+      const f = files.get(name);
+      if (info?.missing && f && !f.used) Object.assign(f, { lingering: true, deleteAfter: clock.now + HOUR });
+      else files.delete(name);
+    },
   };
 }
 
@@ -79,7 +84,7 @@ test('the tool is offered only by hosted servers whose host keeps uploads, and s
   const tool = (await kept.listTools()).tools.find((t) => t.name === 'gemini_upload_link');
   assert.match(tool.description, /straight to Gemini/);
   assert.match(tool.description, /It needs an agent that can run commands in a terminal on that computer, such as Claude Code: the Claude chat apps usually cannot reach the link, so do not offer it there\./);
-  assert.match(tool.description, /The file is deleted after one analysis, or 2 hours after the link if it is never analyzed, and only whoever uploaded it can use it\./);
+  assert.match(tool.description, /Only whoever uploaded the file can use it, for one analysis, after which it is deleted; gemini_count_tokens can estimate its cost without using it up\. One never analyzed is deleted at the next request after 2 hours, and by Google 48 hours after the upload at the latest\./);
   assert.equal(tool.inputSchema.properties.sizeBytes.maximum, 2 * 1024 ** 3);
   assert.ok(tool.inputSchema.properties.mimeType.enum.includes('video/mp4'));
   assert.ok(!('filePath' in tool.inputSchema.properties) && !('fileName' in tool.inputSchema.properties));
@@ -90,12 +95,13 @@ test('a link is opened under a name of the server’s, recorded first, and comes
   const client = await connect({ uploads: store });
   const { text, name, url } = await link(client);
   assert.ok(name && url, text);
-  assert.deepEqual(store.files.get(name), { sizeBytes: 2048, mimeType: 'video/mp4', deleteAfter: store.clock.now + 2 * HOUR });
+  assert.deepEqual(store.files.get(name), { sizeBytes: 2048, mimeType: 'video/mp4', deleteAfter: store.clock.now + 2 * HOUR, used: false });
   const start = mock.requests.filter((r) => r.path === '/upload/v1beta/files' && r.headers['x-goog-upload-command'] === 'start').at(-1);
   assert.deepEqual([start.body.file, start.headers['x-goog-upload-header-content-length'], start.headers['x-goog-api-key']], [{ name }, '2048', 'shared-key-for-tests']);
   assert.ok(!text.includes('shared-key-for-tests'));
-  assert.ok(text.includes(`GEMINI_UPLOAD_FILE='/path/to/the/file'\ncurl -sS --fail-with-body -X POST -H 'X-Goog-Upload-Command: upload, finalize' -H 'X-Goog-Upload-Offset: 0' -T "$GEMINI_UPLOAD_FILE" '${url}'`));
-  assert.ok(text.includes(`$env:GEMINI_UPLOAD_FILE = 'C:\\path\\to\\the\\file'\ncurl.exe -sS --fail-with-body -X POST -H 'X-Goog-Upload-Command: upload, finalize' -H 'X-Goog-Upload-Offset: 0' -T "$env:GEMINI_UPLOAD_FILE" '${url}'`));
+  assert.ok(text.includes(`GEMINI_UPLOAD_FILE='/path/to/the/file'\ncurl -sS --fail-with-body -X POST --globoff -H 'X-Goog-Upload-Command: upload, finalize' -H 'X-Goog-Upload-Offset: 0' -T "$GEMINI_UPLOAD_FILE" '${url}'`));
+  assert.ok(text.includes(`$env:GEMINI_UPLOAD_FILE = 'C:\\path\\to\\the\\file'\ncurl.exe -sS --fail-with-body -X POST --globoff -H 'X-Goog-Upload-Command: upload, finalize' -H 'X-Goog-Upload-Offset: 0' -T "$env:GEMINI_UPLOAD_FILE" '${url}'`));
+  assert.ok(text.includes("A single quote inside the path is written '\\'' in macOS or Linux, and '' in PowerShell."));
 });
 
 test('an uploaded file is analyzed by its name, by any spelling, once, and then deleted from Google', async () => {
@@ -163,7 +169,7 @@ test('a failed analysis keeps the file an hour to try again; then the next call 
   assert.ok(!mock.files.has(second.name), 'deleted by the next call');
 });
 
-test('a link never used is forgotten after its time, and a host can sweep with the person’s key between calls', async () => {
+test('a file never analyzed is deleted after its time, by a host’s sweep with the person’s key between calls', async () => {
   const store = uploadStore();
   const client = await connect({ uploads: store });
   const unused = await link(client);
@@ -171,8 +177,36 @@ test('a link never used is forgotten after its time, and a host can sweep with t
   await upload(uploaded.url, new Uint8Array(2048));
   store.clock.now += 2 * HOUR;
   await sweepUploads({ apiKey: 'shared-key-for-tests', baseUrl: mock.url, uploads: store });
-  assert.ok(!store.files.has(unused.name) && !store.files.has(uploaded.name));
-  assert.ok(!mock.files.has(uploaded.name));
+  assert.ok(!store.files.has(uploaded.name) && !mock.files.has(uploaded.name));
+  // Nothing was uploaded to the unused one yet: its name stays, to look again.
+  assert.equal(store.files.get(unused.name).lingering, true);
+});
+
+test('counting tokens does not use the file up', async () => {
+  const store = uploadStore();
+  const client = await connect({ uploads: store });
+  const { name, url } = await link(client);
+  await upload(url, new Uint8Array(2048));
+  const counted = await client.callTool({ name: 'gemini_count_tokens', arguments: { sources: [name] } });
+  assert.equal(counted.isError, undefined, textOf(counted));
+  assert.ok(mock.files.has(name) && store.get(name));
+  assert.equal((await client.callTool({ name: 'gemini_analyze_video', arguments: { source: name } })).isError, undefined);
+  assert.ok(!mock.files.has(name));
+});
+
+test('a link used after its time, which a sweep found empty, is still looked at and its file deleted', async () => {
+  const store = uploadStore();
+  const client = await connect({ uploads: store });
+  const late = await link(client);
+  store.clock.now += 2 * HOUR;
+  await sweepUploads({ apiKey: 'shared-key-for-tests', baseUrl: mock.url, uploads: store });
+  assert.equal(store.files.get(late.name).lingering, true);
+  assert.equal(textOf(await client.callTool({ name: 'gemini_analyze_video', arguments: { source: late.name } })), NOT_FOUND);
+  await upload(late.url, new Uint8Array(2048));
+  assert.ok(mock.files.has(late.name));
+  store.clock.now += HOUR;
+  await sweepUploads({ apiKey: 'shared-key-for-tests', baseUrl: mock.url, uploads: store });
+  assert.ok(!mock.files.has(late.name) && !store.files.has(late.name));
 });
 
 test('an analysis collected later with gemini_job_status deletes the file when it ends', async () => {
@@ -184,6 +218,10 @@ test('an analysis collected later with gemini_job_status deletes the file when i
   const jobId = textOf(started).match(/Job ID: (\S+)/)?.[1];
   assert.ok(jobId, textOf(started));
   assert.ok(mock.files.has(name), 'still there while it runs');
+  // Analyses end within 15 minutes (GEMINI_TIMEOUT_MS); in use, a file is not due for half an hour.
+  store.clock.now += 20 * 60_000;
+  await sweepUploads({ apiKey: 'shared-key-for-tests', baseUrl: mock.url, uploads: store });
+  assert.ok(mock.files.has(name), 'a sweep while it runs leaves it');
   let done;
   for (let i = 0; i < 20 && !done; i++) {
     const r = await client.callTool({ name: 'gemini_job_status', arguments: { jobId, waitSeconds: 1 } });
