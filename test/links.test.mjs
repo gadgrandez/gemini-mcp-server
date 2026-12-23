@@ -29,7 +29,7 @@ const FILES = {
   jpeg: bytes([0xff, 0xd8, 0xff, 0xe0, 0, 0x10], 'JFIF'),
   gif: bytes('GIF89a', [1, 0]),
   webp: bytes('RIFF', [0, 0, 0, 0], 'WEBPVP8 '),
-  bmp: bytes('BM', new Array(14).fill(0)),
+  bmp: bytes('BM', [0x36, 0, 0, 0, 0, 0, 0, 0, 0x36, 0, 0, 0, 40, 0, 0, 0]),
   tiff: bytes([0x49, 0x49, 0x2a, 0], [8, 0, 0, 0]),
   heic: ftyp('heic'),
   heif: ftyp('mif1'),
@@ -53,6 +53,10 @@ const FILES = {
   gpp: ftyp('3gp5'),
   html: bytes([0xef, 0xbb, 0xbf], '  <!DOCTYPE html><html><head><title>x</title>'),
   csv: bytes('name,amount\nAna,3\n'),
+  avif: ftyp('avif'),
+  utf16: bytes([0xff, 0xfe], 'n\0a\0m\0e\0'),
+  bmText: bytes('BMW,red,2021\nAudi,blue,2020\n'),
+  layerTwo: bytes([0xff, 0xfd, 0x90, 0x64]),
 };
 
 test('the first bytes give the type', () => {
@@ -61,7 +65,7 @@ test('the first bytes give the type', () => {
     heif: ['heif'], pdf: ['pdf'], wav: ['wav'], avi: ['avi'], aiff: ['aiff'], flac: ['flac'], ogg: ['ogg'],
     mp3: ['mp3'], mp3Frame: ['mp3'], aac: ['aac'], flv: ['flv'], wmv: ['wmv'], mpeg: ['mpeg'], webm: ['webm'],
     mp4: ['mp4', 'm4a'], m4a: ['m4a', 'mp4'], mov: ['mov'], gpp: ['3gp'],
-    mkv: undefined, html: undefined, csv: undefined,
+    mkv: undefined, html: undefined, csv: undefined, avif: undefined, utf16: undefined, bmText: undefined, layerTwo: undefined,
   };
   for (const [name, type] of Object.entries(expected)) assert.deepEqual(typeFromBytes(FILES[name]), type, name);
   for (const [name, type] of Object.entries(expected)) {
@@ -257,6 +261,7 @@ const SITE = {
   'https://media.example/scan': { body: FILES.pdf },
   'https://media.example/table': { body: FILES.csv, headers: { 'content-type': 'text/csv' } },
   'https://media.example/sticker': { body: FILES.webp },
+  'https://media.example/avif': { body: FILES.avif, headers: { 'content-type': 'image/avif' } },
   'https://media.example/page': { body: FILES.html },
   'https://media.example/zip': { body: bytes('PK', [3, 4, 0, 0]), headers: { 'content-type': 'application/zip' } },
   'https://media.example/inside': { status: 302, headers: { location: 'http://169.254.169.254/latest' } },
@@ -330,7 +335,7 @@ test('what the person reads when a link cannot be used: no link, no content', as
   const expectations = [
     ['gemini_analyze_image', 'https://media.example/page', 'Error: That link opens a web page, not an image. Use the file’s direct link and try again.'],
     ['gemini_analyze_image', 'https://media.example/movie', 'Error: That link opens a video, not an image. Use a link to an image and try again.'],
-    ['gemini_analyze_document', 'https://media.example/zip', 'Error: That link opens an unsupported file type. Use a link to a PDF or CSV document and try again.'],
+    ['gemini_analyze_document', 'https://media.example/zip', 'Error: That link opens an unsupported file type. Use a link to a PDF or CSV document, or pass mimeType text/csv for a CSV, and try again.'],
     ['gemini_analyze_audio', 'https://media.example/nothing', 'Error: Could not open that link: the site answered with status 404. Check that the link opens the file without signing in and try again, or pass mimeType if you know the file’s type.'],
     ['gemini_analyze_video', 'https://media.example/inside', 'Error: That link leads to an address Gemini may not open, such as a private network or one with a user name and password. Use a public link and try again.'],
     ['gemini_analyze_image', 'https://agents.sofrosine.com/x', 'Error: That link leads to an address Gemini may not open, such as a private network or one with a user name and password. Use a public link and try again.'],
@@ -340,6 +345,8 @@ test('what the person reads when a link cannot be used: no link, no content', as
     assert.equal(result.isError, true, source);
     assert.equal(textOf(result), text);
   }
+  const avif = await client.callTool({ name: 'gemini_analyze_image', arguments: { source: 'https://media.example/avif' } });
+  assert.equal(textOf(avif), 'Error: That link opens an unsupported file type. Use a link to a PNG, JPEG, WEBP, HEIC, HEIF, GIF, BMP or TIFF image and try again.');
   const chat = await client.callTool({ name: 'gemini_chat', arguments: { prompt: 'hi', sources: ['https://media.example/page'] } });
   assert.equal(textOf(chat), 'Error: That link opens a web page, not a file. Use the file’s direct link and try again.');
   const embed = await client.callTool({ name: 'gemini_embed', arguments: { sources: ['https://media.example/sticker'] } });
