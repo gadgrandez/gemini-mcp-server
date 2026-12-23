@@ -153,6 +153,8 @@ Model IDs change as Google releases and retires models; the [Gemini API release 
 
 A host that accepts only some models passes `models`, the model IDs each tool accepts, for example `{ gemini_chat: ['gemini-3.8-flash'], gemini_generate_image: ['gemini-nano-banana-3'] }`. Each tool's `model` argument then names them, and `gemini_list_models` lists only them, with the tools each one works with and the token limits Google gives. Tools left out accept any model ID. `refusedHosts` names hosts (and their subdomains) never opened to find a link's type, such as the host's own; `fetch` replaces the global `fetch` used to open them.
 
+`images` lets the person edit an image `gemini_generate_image` just created, in the same conversation: the host keeps each image for a while and the result gives its ID, such as `image_…`, which `references` (and any other image source) accepts. The image is read from the host's store, never fetched; an unknown, altered or expired ID, or another person's, gets one answer asking to create the image again. It is an object with `save({ data, mimeType })` returning the ID (or `undefined` when it could not keep the image, which is then returned without one), `get(id)`, `isId(text)` and `lifetime`, such as `"one hour"`. Give each person a store of their own. Without it, images come without an ID.
+
 Without the `local` option, the server reads no local files and never uploads to the Files API, so it also refuses Files API names (`files/...`) and Files API URIs as sources, including Deep Research documents, and does not offer `gemini_upload_file`, `gemini_list_files` or `gemini_delete_file`. Those would only reach the storage of the host's own API key.
 
 ### Usage reports
@@ -186,7 +188,7 @@ interface UsageReport {
 
 ## Changes
 
-- Unreleased: `gemini_generate_image` creates and edits images with Nano Banana 3. Links without a known extension are opened to find their file type. Hosts can limit the models each tool offers (`models`).
+- Unreleased: `gemini_generate_image` creates and edits images with Nano Banana 3. Links without a known extension are opened to find their file type. Hosts can limit the models each tool offers (`models`), and keep created images so they can be edited by ID (`images`).
 - 4.1.0: `onUsage` usage reports for hosted servers; hosted servers no longer offer the Files API tools or accept Files API sources.
 
 ## Development
