@@ -230,6 +230,20 @@ test('internal addresses are never opened, directly or through a redirect', asyn
   }
 });
 
+test("a host's own rule for public addresses replaces the built-in one, and refused hosts still apply", async () => {
+  // A host that keeps its rule elsewhere: here it refuses one public name and lets an IPv4-compatible address through.
+  const publicAddress = (address) => !address.includes('blocked.example');
+  const site = { 'https://short.example/x': { status: 307, headers: { location: 'https://blocked.example/a' } }, 'https://files.example/a': { status: 206, body: FILES.jpeg } };
+  const refused = open('https://short.example/x', site, { publicAddress });
+  await assert.rejects(refused.result, /may not open/);
+  assert.deepEqual(refused.w.requests.map((r) => r.url), ['https://short.example/x']);
+  const allowed = open('https://files.example/a', site, { publicAddress });
+  assert.deepEqual(await allowed.result, { types: ['jpg'] });
+  const own = open('https://agents.sofrosine.com/panel', {}, { publicAddress, refusedHosts: ['agents.sofrosine.com'] });
+  await assert.rejects(own.result, /may not open/);
+  assert.equal(own.w.requests.length, 0);
+});
+
 // --- Through the MCP tools -------------------------------------------------------------------------------------
 
 async function connect(options) {
