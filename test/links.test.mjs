@@ -315,19 +315,84 @@ test('every tool that takes files finds the type behind a link', async () => {
   assert.ok(w.requests.every((r) => r.method === 'GET'));
 });
 
-test('a type given, a known extension, gs:// and YouTube open nothing', async () => {
+test('gs:// and YouTube open nothing', async () => {
   const w = web(SITE);
   const client = await connect({ fetch: w.fetch });
-  await client.callTool({ name: 'gemini_analyze_image', arguments: { source: 'https://cdn.example/photo.webp?w=200' } });
-  assert.equal(lastInteraction().input[0].mime_type, 'image/webp');
-  await client.callTool({ name: 'gemini_analyze_image', arguments: { source: 'https://picsum.example/200', mimeType: 'image/png' } });
-  assert.equal(lastInteraction().input[0].mime_type, 'image/png');
   await client.callTool({ name: 'gemini_analyze_video', arguments: { source: 'https://www.youtube.com/watch?v=abc' } });
+  assert.equal(lastInteraction().input[0].uri, 'https://www.youtube.com/watch?v=abc');
   const gs = await client.callTool({ name: 'gemini_analyze_image', arguments: { source: 'gs://bucket/photo' } });
   assert.match(textOf(gs), /Cannot infer a supported image MIME type/);
-  await client.callTool({ name: 'gemini_chat', arguments: { prompt: 'hi', sources: ['https://cdn.example/a.mp3'] } });
-  assert.equal(lastInteraction().input[0].mime_type, 'audio/mp3');
+  await client.callTool({ name: 'gemini_analyze_image', arguments: { source: 'gs://bucket/photo.png' } });
+  assert.equal(lastInteraction().input[0].mime_type, 'image/png');
   assert.equal(w.requests.length, 0);
+});
+
+const interactions = () => mock.requests.filter((r) => r.path.endsWith('/interactions')).length;
+const PAGE_SITE = {
+  ...SITE,
+  'https://video.example/@ana/video/123': { body: FILES.html, headers: { 'content-type': 'text/html; charset=utf-8' } },
+  'https://share.example/v/clip.mp4': { status: 301, headers: { location: 'https://share.example/watch?v=clip' } },
+  'https://share.example/watch?v=clip': { body: FILES.html },
+  'https://cdn.example/photo.jpg': { body: FILES.html, headers: { 'content-type': 'text/html' } },
+  'https://cdn.example/real.mp4': { body: FILES.mp4, headers: { 'content-type': 'video/mp4' } },
+  'https://locked.example/clip': { status: 403, body: FILES.html, headers: { 'content-type': 'text/html' } },
+  'https://locked.example/clip.mp4': { status: 403 },
+  'https://slow.example/clip.mp4': (init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason))),
+  'https://cdn.example/odd.mp4': { body: FILES.csv, headers: { 'content-type': 'application/octet-stream' } },
+};
+
+test('a link with a type given or a known extension is still opened, and a web page never reaches Gemini', async () => {
+  const w = web(PAGE_SITE);
+  const client = await connect({ fetch: w.fetch, refusedHosts: ['agents.sofrosine.com'] });
+  const refused = [
+    // A page sent with mimeType: what cost 907 credits on 2026-12-22.
+    ['gemini_analyze_video', { source: 'https://video.example/@ana/video/123', mimeType: 'video/mp4' }, 'Error: That link opens a web page, not a video. Use the file’s direct link and try again.'],
+    // A share link ending in .mp4 that redirects to a page.
+    ['gemini_analyze_video', { source: 'https://share.example/v/clip.mp4' }, 'Error: That link opens a web page, not a video. Use the file’s direct link and try again.'],
+    ['gemini_analyze_audio', { source: 'https://share.example/v/clip.mp4', mimeType: 'audio/mp4' }, 'Error: That link opens a web page, not an audio file. Use the file’s direct link and try again.'],
+    ['gemini_analyze_document', { source: 'https://video.example/@ana/video/123', mimeType: 'application/pdf' }, 'Error: That link opens a web page, not a PDF or CSV document. Use the file’s direct link and try again.'],
+    ['gemini_analyze_image', { source: 'https://cdn.example/photo.jpg' }, 'Error: That link opens a web page, not an image. Use the file’s direct link and try again.'],
+    ['gemini_transcribe_audio', { source: 'https://share.example/v/clip.mp4', mimeType: 'audio/mp4' }, 'Error: That link opens a web page, not an audio file. Use the file’s direct link and try again.'],
+    ['gemini_generate_image', { prompt: 'a cat', references: ['https://cdn.example/photo.jpg'] }, 'Error: That link opens a web page, not an image. Use the file’s direct link and try again.'],
+    ['gemini_chat', { prompt: 'hi', sources: ['https://share.example/v/clip.mp4'] }, 'Error: That link opens a web page, not a video. Use the file’s direct link and try again.'],
+    ['gemini_count_tokens', { sources: ['https://cdn.example/photo.jpg'] }, 'Error: That link opens a web page, not an image. Use the file’s direct link and try again.'],
+    ['gemini_embed', { sources: ['https://cdn.example/photo.jpg'] }, 'Error: That link opens a web page, not an image. Use the file’s direct link and try again.'],
+    ['gemini_deep_research', { query: 'q', documents: ['https://cdn.example/photo.jpg'] }, 'Error: That link opens a web page, not an image. Use the file’s direct link and try again.'],
+    // Internal addresses are refused whatever type is given.
+    ['gemini_analyze_video', { source: 'http://169.254.169.254/latest/x.mp4', mimeType: 'video/mp4' }, 'Error: That link leads to an address Gemini may not open, such as a private network or one with a user name and password. Use a public link and try again.'],
+  ];
+  for (const [name, args, text] of refused) {
+    const before = interactions() + mock.requests.filter((r) => /:(countTokens|batchEmbedContents|embedContent)$/.test(r.path)).length;
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(textOf(result), text, name);
+    assert.equal(interactions() + mock.requests.filter((r) => /:(countTokens|batchEmbedContents|embedContent)$/.test(r.path)).length, before, `${name} reached Gemini`);
+  }
+  assert.ok(w.requests.every((r) => r.method === 'GET'));
+});
+
+test('a file with a type given or a known extension goes as before when its site cannot be opened or says nothing clear', async () => {
+  const w = web(PAGE_SITE);
+  const client = await connect({ fetch: w.fetch });
+  const passes = [
+    // A real file whose server does not let this server open it: Gemini may still fetch it.
+    [{ source: 'https://locked.example/clip', mimeType: 'video/mp4' }, 'video/mp4'],
+    [{ source: 'https://locked.example/clip.mp4' }, 'video/mp4'],
+    [{ source: 'https://slow.example/clip.mp4' }, 'video/mp4'],
+    [{ source: 'https://cdn.example/real.mp4', mimeType: 'video/webm' }, 'video/webm'],
+    [{ source: 'https://cdn.example/odd.mp4' }, 'video/mp4'],
+  ];
+  for (const [args, mime] of passes) {
+    const result = await client.callTool({ name: 'gemini_analyze_video', arguments: { ...args, processing: 'agentic' } });
+    assert.equal(result.isError, undefined, `${args.source}: ${textOf(result)}`);
+    assert.deepEqual([lastInteraction().input[0].uri, lastInteraction().input[0].mime_type], [args.source, mime]);
+  }
+});
+
+test('a link is opened once per call, even when its kind had to be found first', async () => {
+  const w = web(SITE);
+  const client = await connect({ fetch: w.fetch });
+  await client.callTool({ name: 'gemini_chat', arguments: { prompt: 'hi', sources: ['https://media.example/scan'] } });
+  assert.deepEqual(w.requests.map((r) => r.url), ['https://media.example/scan']);
 });
 
 test('what the person reads when a link cannot be used: no link, no content', async () => {
