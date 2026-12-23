@@ -2,6 +2,7 @@ import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { buildConfig, createClient } from './lib/config.js';
 import { createJobStore } from './lib/jobs.js';
 import { createUsageReporter } from './lib/usage.js';
+import { offeredModels } from './lib/models.js';
 import { registerMediaTools } from './tools/media.js';
 import { registerFileTools } from './tools/files.js';
 import { registerGeminiTools } from './tools/gemini.js';
@@ -78,8 +79,15 @@ function instructions(local) {
  *   without the report and 'done' when a call observes it finished. Calls that never reach
  *   Google report nothing. Errors and rejections from onUsage are ignored; it is awaited
  *   before the tool result is returned.
+ * @param {Record<string, string[]>} [options.models] Model IDs each tool accepts, by tool name, for hosts that
+ *   accept only some models. Each tool's `model` argument then names them, and gemini_list_models lists only
+ *   them, with the tools each one works with. Tools left out accept any model ID, as without the option.
+ * @param {string[]} [options.refusedHosts] Host names (and their subdomains) never opened to find a link's file
+ *   type, besides private and local addresses, which never are: the host's own, for example.
+ * @param {typeof fetch} [options.fetch] Opens links whose file type their name does not give; the global fetch
+ *   when omitted.
  */
-export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage } = {}) {
+export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage, models, refusedHosts = [], fetch } = {}) {
   const config = buildConfig(env);
   const ctx = {
     ai: createClient(apiKey, config, baseUrl ?? env.GEMINI_BASE_URL),
@@ -87,6 +95,9 @@ export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJo
     jobs,
     local,
     reportUsage: createUsageReporter(onUsage),
+    models: offeredModels(models),
+    refusedHosts: refusedHosts.map((host) => String(host).toLowerCase()),
+    fetch: fetch ?? ((...args) => globalThis.fetch(...args)),
   };
 
   const server = new McpServer(

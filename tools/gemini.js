@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { THINKING_LEVELS } from '../lib/config.js';
-import { kindOf, resolveSource, sourceDescription, toPart } from '../lib/sources.js';
+import { kindOf, resolveSource, sourceDescription, sourceType, toPart } from '../lib/sources.js';
 import { runInteraction, usageLine } from '../lib/run.js';
 import { embeddingUsage } from '../lib/usage.js';
+import { modelDescription, toolsByModel } from '../lib/models.js';
 import { success, failure, withDeadline } from './result.js';
 
 // gemini-embedding-2 accepts these formats only.
@@ -16,20 +17,14 @@ const EMBEDDING_MIME = {
   mov: 'video/mov',
   pdf: 'application/pdf',
 };
-
-function inferKind(source) {
-  if (/^files\//.test(source)) return undefined;
-  const kind = kindOf(source);
-  if (!kind) throw new Error(`Cannot infer the media kind of "${source}" from its extension`);
-  return kind;
-}
+const EMBEDDING_FORMATS = 'a PNG, JPEG, MP3, WAV, MP4, MOV or PDF file';
 
 async function resolveMany(ctx, sources, options) {
   const resolved = [];
   try {
     for (const source of sources) {
-      const kind = inferKind(source) || 'document';
-      resolved.push(await resolveSource(ctx, kind, source, undefined, options));
+      const { kind, mimeType } = await sourceType(ctx, source);
+      resolved.push(await resolveSource(ctx, kind, source, mimeType, options));
     }
     return resolved;
   } catch (e) {
@@ -38,9 +33,57 @@ async function resolveMany(ctx, sources, options) {
   }
 }
 
+const matches = (filter, ...texts) => !filter || texts.join(' ').toLowerCase().includes(filter.toLowerCase());
+
+const limitsLine = (m) => `  input tokens: ${m.inputTokenLimit ?? 'N/A'} | output tokens: ${m.outputTokenLimit ?? 'N/A'}`;
+
+/** Every model of the API key, as Google lists it. */
+async function allRows(ai, filter) {
+  const rows = [];
+  const pager = await ai.models.list({ config: { pageSize: 100 } });
+  for await (const m of pager) {
+    if (!matches(filter, m.name, m.displayName || '')) continue;
+    rows.push(
+      [
+        `${m.name?.replace(/^models\//, '')}${m.displayName ? ` (${m.displayName})` : ''}`,
+        limitsLine(m),
+        m.supportedActions?.length ? `  actions: ${m.supportedActions.join(', ')}` : undefined,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    );
+  }
+  return rows;
+}
+
+/**
+ * The models the host offers, with the tools each works with. Names and token limits come from Google when it
+ * lists the model; a model it does not list, or a list that fails, shows without them.
+ */
+async function offeredRows(ai, models, filter) {
+  const google = new Map();
+  try {
+    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    for await (const m of pager) google.set(m.name?.replace(/^models\//, ''), m);
+  } catch {
+    // The offered models are still worth listing.
+  }
+  const rows = [];
+  for (const [id, tools] of toolsByModel(models)) {
+    const m = google.get(id);
+    if (!matches(filter, id, m?.displayName || '')) continue;
+    rows.push(
+      [`${id}${m?.displayName ? ` (${m.displayName})` : ''}`, m ? limitsLine(m) : undefined, `  tools: ${tools.join(', ')}`]
+        .filter(Boolean)
+        .join('\n'),
+    );
+  }
+  return rows;
+}
+
 export function registerGeminiTools(server, ctx) {
   const { ai, config, local } = ctx;
-  const SOURCES_DESCRIPTION = `${sourceDescription(ctx)}; the kind (video, audio, image, document) is inferred from the extension`;
+  const SOURCES_DESCRIPTION = `${sourceDescription(ctx)}; the kind (video, audio, image, document) is inferred from the extension, or from the file itself when a link has none`;
 
   server.registerTool(
     'gemini_chat',
@@ -57,7 +100,7 @@ export function registerGeminiTools(server, ctx) {
           .optional()
           .describe(`Files to include as context. ${SOURCES_DESCRIPTION}`),
         systemInstruction: z.string().optional().describe('System instruction for Gemini'),
-        model: z.string().optional().describe(`Gemini model ID (default: ${config.model})`),
+        model: z.string().optional().describe(modelDescription(ctx, 'gemini_chat', 'Gemini model ID', config.model)),
         thinkingLevel: z
           .enum(THINKING_LEVELS)
           .optional()
@@ -94,9 +137,11 @@ export function registerGeminiTools(server, ctx) {
     'gemini_list_models',
     {
       title: 'List Gemini models',
-      description:
-        'List the Gemini models available to this API key, with their input and output token limits. ' +
-        'Use it to find current model IDs, since Google releases and retires models often.',
+      description: ctx.models
+        ? 'List the Gemini models you can use here, with the tools each one works with and its input and output ' +
+          'token limits. Any other model is refused.'
+        : 'List the Gemini models available to this API key, with their input and output token limits. ' +
+          'Use it to find current model IDs, since Google releases and retires models often.',
       inputSchema: z.object({
         filter: z.string().optional().describe('Only list models whose ID or name contains this text'),
       }),
@@ -104,24 +149,10 @@ export function registerGeminiTools(server, ctx) {
     },
     async ({ filter }) => {
       try {
-        const needle = filter?.toLowerCase();
-        const rows = [];
-        const pager = await ai.models.list({ config: { pageSize: 100 } });
-        for await (const m of pager) {
-          const haystack = `${m.name} ${m.displayName || ''}`.toLowerCase();
-          if (needle && !haystack.includes(needle)) continue;
-          rows.push(
-            [
-              `${m.name?.replace(/^models\//, '')}${m.displayName ? ` (${m.displayName})` : ''}`,
-              `  input tokens: ${m.inputTokenLimit ?? 'N/A'} | output tokens: ${m.outputTokenLimit ?? 'N/A'}`,
-              m.supportedActions?.length ? `  actions: ${m.supportedActions.join(', ')}` : undefined,
-            ]
-              .filter(Boolean)
-              .join('\n'),
-          );
-        }
+        const rows = ctx.models ? await offeredRows(ai, ctx.models, filter) : await allRows(ai, filter);
         if (rows.length === 0) return success(filter ? `No models match "${filter}".` : 'No models found.');
-        return success(`Gemini models (${rows.length}):\n\n${rows.join('\n\n')}`);
+        const heading = ctx.models ? 'Gemini models you can use' : 'Gemini models';
+        return success(`${heading} (${rows.length}):\n\n${rows.join('\n\n')}`);
       } catch (e) {
         return failure(e);
       }
@@ -139,7 +170,7 @@ export function registerGeminiTools(server, ctx) {
       inputSchema: z.object({
         prompt: z.string().optional().describe('Text to include in the count'),
         sources: z.array(z.string()).optional().describe(`Files to include. ${SOURCES_DESCRIPTION}`),
-        model: z.string().optional().describe(`Gemini model ID (default: ${config.model})`),
+        model: z.string().optional().describe(modelDescription(ctx, 'gemini_count_tokens', 'Gemini model ID', config.model)),
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     },
@@ -207,7 +238,10 @@ export function registerGeminiTools(server, ctx) {
                 .default(false)
                 .describe('Return the full vectors as JSON instead of a preview'),
             }),
-        model: z.string().optional().describe(`Embedding model ID (default: ${config.embeddingModel})`),
+        model: z
+          .string()
+          .optional()
+          .describe(modelDescription(ctx, 'gemini_embed', 'Embedding model ID', config.embeddingModel)),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
@@ -220,15 +254,24 @@ export function registerGeminiTools(server, ctx) {
           if (textItems.length + mediaItems.length === 0) throw new Error('Provide texts, sources, or both');
 
           for (const source of mediaItems) {
+            if (/^files\//.test(source)) {
+              resolved.push(await resolveSource(ctx, 'document', source));
+              continue;
+            }
             const ext = source.split(/[?#]/)[0].split('.').pop().toLowerCase();
-            const mime = /^files\//.test(source) ? undefined : EMBEDDING_MIME[ext];
-            if (!/^files\//.test(source) && !mime) {
+            let { kind, mimeType } = { kind: kindOf(source), mimeType: EMBEDDING_MIME[ext] };
+            if (!kind && /^https?:\/\//i.test(source)) {
+              // A link that does not say its type in its name is opened to find it.
+              const found = await sourceType(ctx, source, { accepts: (e) => Boolean(EMBEDDING_MIME[e]), formats: EMBEDDING_FORMATS });
+              ({ kind } = found);
+              mimeType = EMBEDDING_MIME[found.extension];
+            }
+            if (!mimeType) {
               throw new Error(
                 `"${source}" is not a format gemini-embedding-2 accepts (${Object.keys(EMBEDDING_MIME).join(', ')})`,
               );
             }
-            const kind = /^files\//.test(source) ? 'document' : kindOf(source);
-            resolved.push(await resolveSource(ctx, kind, source, mime));
+            resolved.push(await resolveSource(ctx, kind, source, mimeType));
           }
 
           const textParts = textItems.map((text) => ({ text }));
