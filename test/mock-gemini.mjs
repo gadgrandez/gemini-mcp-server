@@ -116,6 +116,36 @@ function interactionEvents(body) {
     ];
   }
 
+  if (input.includes('AGENTIC')) {
+    // Agentic video, as Google bills it: the frames and audio the model loaded while it watched are tool use tokens,
+    // not input tokens (production charges of 2026-12-22: 36 input and 4,636 tool use tokens for a short video).
+    return [
+      created,
+      { event_type: 'step.start', index: 0, step: { type: 'model_output', content: [] } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'A cat jumps onto the table at 00:03.' } },
+      { event_type: 'step.stop', index: 0 },
+      {
+        event_type: 'interaction.completed',
+        interaction: {
+          id: 'int_agentic',
+          status: 'completed',
+          usage: {
+            total_input_tokens: 36,
+            total_cached_tokens: 0,
+            total_output_tokens: 440,
+            total_thought_tokens: 3280,
+            total_tool_use_tokens: 4636,
+            input_tokens_by_modality: [{ modality: 'text', tokens: 36 }],
+            tool_use_tokens_by_modality: [
+              { modality: 'video', tokens: 4500 },
+              { modality: 'audio', tokens: 136 },
+            ],
+          },
+        },
+      },
+    ];
+  }
+
   if (input.includes('HOPS')) {
     // Two continuation hops, as the SDK streams them with automatic continuation.
     return [
