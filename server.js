@@ -77,8 +77,8 @@ function instructions(local) {
  *
  * @typedef {object} UploadStore
  * @property {(file: { name: string, sizeBytes: number, mimeType: string }) => void | Promise<void>} claim Records the
- *   file before its link is handed out; throws an Error the person can read to refuse it (too many waiting, …).
- * @property {(name: string) => { mimeType: string, sizeBytes: number } | undefined | Promise<…>} get The person's file,
+ *   file before its link is handed out; throws an Error the person can read to refuse it (too many waiting).
+ * @property {(name: string) => { mimeType: string, sizeBytes: number } | undefined | Promise<{ mimeType: string, sizeBytes: number } | undefined>} get The person's file,
  *   or undefined when it is not theirs, never was, or its time has passed.
  * @property {(name: string, outcome: 'done' | 'failed' | 'kept') => void | Promise<void>} settle An analysis used it:
  *   done (delete it now), failed (keep it a while to try again) or kept (Deep Research reads it later).
