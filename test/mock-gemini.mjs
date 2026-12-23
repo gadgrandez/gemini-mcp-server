@@ -11,6 +11,11 @@ function sse(res, events) {
   res.end();
 }
 
+function text(res, status, body, headers = {}) {
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', ...headers });
+  res.end(body);
+}
+
 function json(res, status, body, headers = {}) {
   res.writeHead(status, { 'content-type': 'application/json', ...headers });
   res.end(JSON.stringify(body));
@@ -234,6 +239,7 @@ function interactionEvents(body) {
 export async function startMockGemini() {
   const requests = [];
   const files = new Map();
+  const uploads = new Map();
   const research = new Map();
   let counter = 0;
 
@@ -425,43 +431,82 @@ export async function startMockGemini() {
       return sse(res, interactionEvents(body || {}));
     }
 
-    if (req.method === 'POST' && url.pathname === '/upload/v1beta/files') {
+    // Resumable uploads as the real Files API answered on 2026-12-23: a name of the caller's own is kept, the same name
+    // twice is 409, the declared size is enforced when the upload is finalized, and a finished link takes no more.
+    if (req.method === 'POST' && url.pathname === '/upload/v1beta/files' && !url.searchParams.has('upload_id')) {
+      const wanted = body?.file?.name;
+      if (wanted && !/^files\/[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(wanted)) {
+        return json(res, 400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'File resource name may only contain lowercase alphanumeric characters or dashes (-)' } });
+      }
+      // A declared size of 1234567 bytes stands for Google's shared storage being full.
+      if (req.headers['x-goog-upload-header-content-length'] === '1234567') {
+        return json(res, 429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'File storage quota exceeded.' } });
+      }
       counter += 1;
-      const name = `files/mock${counter}`;
-      files.set(name, {
+      const name = wanted || `files/mock${counter}`;
+      uploads.set(name, {
         name,
-        displayName: body?.file?.displayName,
+        displayName: body?.file?.displayName ?? body?.file?.display_name,
         mimeType: body?.file?.mimeType || req.headers['x-goog-upload-header-content-type'],
-        uri: `https://generativelanguage.googleapis.com/v1beta/${name}`,
-        sizeBytes: String(req.headers['x-goog-upload-header-content-length'] || 0),
-        state: 'PROCESSING',
+        declared: Number(req.headers['x-goog-upload-header-content-length'] || 0),
+        received: 0,
+        status: 'active',
       });
       return json(
         res,
         200,
         {},
         {
-          'x-goog-upload-url': `http://127.0.0.1:${port}/upload-session/${name}`,
+          'x-goog-upload-url': `http://127.0.0.1:${port}/upload/v1beta/files?upload_id=${name.slice('files/'.length)}-${counter}&upload_protocol=resumable`,
           'x-goog-upload-status': 'active',
         },
       );
     }
 
-    if (req.method === 'POST' && url.pathname.startsWith('/upload-session/')) {
-      const name = url.pathname.replace('/upload-session/', '');
-      const file = files.get(name);
+    if (req.method === 'POST' && url.searchParams.get('upload_protocol') === 'resumable') {
+      const name = `files/${url.searchParams.get('upload_id').replace(/-\d+$/, '')}`;
+      const upload = uploads.get(name);
+      const command = String(req.headers['x-goog-upload-command'] || '');
+      if (!upload) return json(res, 404, { error: { code: 404, message: 'unknown upload' } });
+      if (upload.status !== 'active') return text(res, 400, 'Upload has already been terminated.', { 'x-goog-upload-status': upload.status });
+      if (command.includes('cancel')) {
+        upload.status = 'cancelled';
+        return text(res, 200, '', { 'x-goog-upload-status': 'cancelled' });
+      }
+      upload.received += raw.length;
+      if (!command.includes('finalize')) return text(res, 200, '', { 'x-goog-upload-status': 'active' });
+      if (upload.declared && upload.received !== upload.declared) {
+        upload.status = 'final';
+        return text(res, 400, `Can not finalize upload.  Current size is ${upload.received}.  Expected final size is ${upload.declared}.`);
+      }
+      if (files.has(name)) {
+        upload.status = 'final';
+        return json(res, 409, { error: { code: 409, status: 'ALREADY_EXISTS', message: `${name.slice(6)} already exists.` } });
+      }
+      upload.status = 'final';
+      const file = {
+        name,
+        displayName: upload.displayName,
+        mimeType: upload.mimeType,
+        uri: `https://generativelanguage.googleapis.com/v1beta/${name}`,
+        sizeBytes: String(upload.received),
+        state: 'PROCESSING',
+        createTime: new Date().toISOString(),
+      };
+      files.set(name, file);
       return json(res, 200, { file }, { 'x-goog-upload-status': 'final' });
     }
 
     const fileMatch = url.pathname.match(/^\/v1beta\/(files\/[\w-]+)$/);
     if (fileMatch && req.method === 'GET') {
       const file = files.get(fileMatch[1]);
-      if (!file) return json(res, 404, { error: { code: 404, message: 'not found', status: 'NOT_FOUND' } });
+      // Google answers 403 for a file that does not exist, or no longer does (2026-12-23).
+      if (!file) return json(res, 403, { error: { code: 403, message: 'You do not have permission to access the File or it may not exist.', status: 'PERMISSION_DENIED' } });
       file.state = 'ACTIVE';
       return json(res, 200, file);
     }
     if (fileMatch && req.method === 'DELETE') {
-      files.delete(fileMatch[1]);
+      if (!files.delete(fileMatch[1])) return json(res, 403, { error: { code: 403, message: 'You do not have permission to access the File or it may not exist.', status: 'PERMISSION_DENIED' } });
       return json(res, 200, {});
     }
     if (req.method === 'GET' && url.pathname === '/v1beta/files') {
