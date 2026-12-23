@@ -1,5 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { startMockGemini } from './mock-gemini.mjs';
+import { VERSION } from '../server.js';
 
 const serverPath = fileURLToPath(new URL('../index.js', import.meta.url));
 
@@ -78,6 +80,12 @@ after(async () => {
   await shortClient?.close();
   await mock?.close();
   if (dir) await rm(dir, { recursive: true, force: true });
+});
+
+test('says the version package.json gives, the only place it is written', async () => {
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(client.getServerVersion()?.version, version);
+  assert.equal(VERSION, version);
 });
 
 test('exposes the expected tools', async () => {
