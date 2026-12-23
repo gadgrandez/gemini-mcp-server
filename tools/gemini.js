@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { THINKING_LEVELS } from '../lib/config.js';
-import { kindOf, resolveSource, sourceDescription, sourceType, toPart } from '../lib/sources.js';
+import { isImageId, kindOf, resolveSource, sourceDescription, sourceType, toPart } from '../lib/sources.js';
 import { runInteraction, usageLine } from '../lib/run.js';
 import { embeddingUsage } from '../lib/usage.js';
 import { modelDescription, toolsByModel } from '../lib/models.js';
@@ -256,6 +256,14 @@ export function registerGeminiTools(server, ctx) {
           for (const source of mediaItems) {
             if (/^files\//.test(source)) {
               resolved.push(await resolveSource(ctx, 'document', source));
+              continue;
+            }
+            if (isImageId(ctx, source)) {
+              const image = await resolveSource(ctx, 'image', source);
+              if (!Object.values(EMBEDDING_MIME).includes(image.block.mime_type)) {
+                throw new Error(`That image is not a format gemini-embedding-2 accepts (${Object.keys(EMBEDDING_MIME).join(', ')})`);
+              }
+              resolved.push(image);
               continue;
             }
             const ext = source.split(/[?#]/)[0].split('.').pop().toLowerCase();

@@ -52,6 +52,26 @@ async function save(local, outputPath, image, index) {
   return local.writeBase64(`${base}${index ? `-${index + 1}` : ''}.${extension}`, image.data);
 }
 
+/**
+ * Keeps each image in the host's store and says its ID, for the agent to pass in references. An image the store
+ * cannot keep is still returned, without an ID; the store says why in its own log.
+ */
+async function imageIds(store, images) {
+  const lines = [];
+  for (const [index, image] of images.entries()) {
+    let id;
+    try {
+      id = await store.save(image);
+    } catch {
+      id = undefined;
+    }
+    if (!id) continue;
+    const which = images.length > 1 ? `Image ${index + 1} ID` : 'Image ID';
+    lines.push(`${which}: ${id} (to change this image, pass this ID in references; it lasts ${store.lifetime})`);
+  }
+  return lines;
+}
+
 export function registerImageTools(server, ctx) {
   const { config, local } = ctx;
   const sizes = local ? LOCAL_SIZES : HOSTED_SIZES;
@@ -64,14 +84,21 @@ export function registerImageTools(server, ctx) {
         'Create an image from a text description, or edit and combine images: pass them as references ' +
         'and say what to change. Returns the image itself. Describe the subject, style, composition, ' +
         'lighting and any text to render; Gemini renders legible text in images. Every image carries ' +
-        "Google's invisible SynthID watermark.",
+        "Google's invisible SynthID watermark." +
+        (ctx.images
+          ? ` Each image comes with an image ID: to change an image you created, pass its ID in references and say ` +
+            `what to change. An ID lasts ${ctx.images.lifetime} and only works here; it is not a link to open or share.`
+          : ''),
       inputSchema: z.object({
         prompt: z.string().min(1).describe('What to create, or what to change in the reference images'),
         references: z
           .array(z.string())
           .max(MAX_REFERENCES)
           .optional()
-          .describe(`Images to edit, combine or take style and characters from (up to ${MAX_REFERENCES}). ${sourceDescription(ctx)}`),
+          .describe(
+            `Images to edit, combine or take style and characters from (up to ${MAX_REFERENCES}). ${sourceDescription(ctx)}` +
+              (ctx.images ? `, or the image ID this tool returned with an image (it lasts ${ctx.images.lifetime})` : ''),
+          ),
         aspectRatio: z
           .enum(IMAGE_ASPECT_RATIOS)
           .optional()
@@ -131,6 +158,7 @@ export function registerImageTools(server, ctx) {
             throw new Error(`Gemini returned no image (status "${interaction?.status || 'unknown'}"; ${shape(interaction)}).${reason}`);
           }
           const notes = [usageLine(interaction.usage, modelId), ...resolved.map((r) => r.note).filter(Boolean)];
+          if (ctx.images) notes.push(...(await imageIds(ctx.images, images)));
           if (outputPath && local) {
             for (const [index, image] of images.entries()) notes.push(`Saved to ${await save(local, outputPath, image, index)}`);
           }

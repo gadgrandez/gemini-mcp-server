@@ -59,6 +59,19 @@ function instructions(local) {
  */
 
 /**
+ * Where a host keeps the images gemini_generate_image creates, for the person who created them only.
+ *
+ * @typedef {object} ImageStore
+ * @property {(image: { data: string, mimeType: string }) => string | undefined | Promise<string | undefined>} save
+ *   Keeps the image (base64 data) and returns its ID, or undefined when it could not be kept: the image is then
+ *   returned without one.
+ * @property {(id: string) => { data: string, mimeType: string } | undefined | Promise<{ data: string, mimeType: string } | undefined>} get
+ *   The image, or undefined when the ID is unknown, altered, another person's or past its time.
+ * @property {(text: string) => boolean} isId Whether the text has the form of its IDs, kept or not.
+ * @property {string} lifetime How long an ID lasts, for the agent: "one hour".
+ */
+
+/**
  * Creates a Gemini MCP server bound to one API key. Use it as the factory of
  * createMcpHandler (HTTP) or serveStdio, which may build one instance per
  * request. Running jobs live in `jobs`: pass the same store for every request
@@ -86,8 +99,11 @@ function instructions(local) {
  *   type, besides private and local addresses, which never are: the host's own, for example.
  * @param {typeof fetch} [options.fetch] Opens links whose file type their name does not give; the global fetch
  *   when omitted.
+ * @param {ImageStore} [options.images] Keeps the images gemini_generate_image creates for a while, so the person can
+ *   edit one next: each comes with an ID that references (and any image source) accepts. Without it, images come
+ *   without an ID, as before.
  */
-export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage, models, refusedHosts = [], fetch } = {}) {
+export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage, models, refusedHosts = [], fetch, images } = {}) {
   const config = buildConfig(env);
   const ctx = {
     ai: createClient(apiKey, config, baseUrl ?? env.GEMINI_BASE_URL),
@@ -98,6 +114,7 @@ export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJo
     models: offeredModels(models),
     refusedHosts: refusedHosts.map((host) => String(host).toLowerCase()),
     fetch: fetch ?? ((...args) => globalThis.fetch(...args)),
+    images,
   };
 
   const server = new McpServer(
