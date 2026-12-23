@@ -185,6 +185,18 @@ test('a file never analyzed is deleted after its time, by a host’s sweep with 
   assert.ok(!store.files.has(unused.name));
 });
 
+test('an uploaded image serves as a reference of gemini_generate_image, once', async () => {
+  const store = uploadStore();
+  const client = await connect({ uploads: store });
+  const { name, url } = await link(client, { sizeBytes: 512, mimeType: 'image/png' });
+  await upload(url, new Uint8Array(512));
+  const made = await client.callTool({ name: 'gemini_generate_image', arguments: { prompt: 'make the sky blue', references: [name] } });
+  assert.equal(made.isError, undefined, textOf(made));
+  const sent = mock.requests.filter((r) => r.body?.response_format?.type === 'image').at(-1).body.input[0];
+  assert.deepEqual([sent.type, sent.uri, sent.mime_type], ['image', `https://generativelanguage.googleapis.com/v1beta/${name}`, 'image/png']);
+  assert.ok(!mock.files.has(name));
+});
+
 test('counting tokens does not use the file up', async () => {
   const store = uploadStore();
   const client = await connect({ uploads: store });

@@ -68,7 +68,8 @@ function registerUploadLinkTool(server, ctx) {
       description:
         'Get a link and a command to upload a file of up to 2 GB from the user’s computer straight to Gemini, then ' +
         'analyze it by passing the returned name (files/...) as the source of gemini_analyze_video, ' +
-        'gemini_analyze_audio, gemini_transcribe_audio, gemini_analyze_image or gemini_analyze_document. Use it for ' +
+        'gemini_analyze_audio, gemini_transcribe_audio, gemini_analyze_image or gemini_analyze_document, or an image ' +
+        'among the references of gemini_generate_image. Use it for ' +
         'files too large to pass otherwise. It needs an agent that can run commands in a terminal on that computer, ' +
         'such as Claude Code: the Claude chat apps usually cannot reach the link, so do not offer it there. Give the ' +
         'file’s exact size in bytes and its type. Only whoever uploaded the file can use it, for one analysis, after ' +
