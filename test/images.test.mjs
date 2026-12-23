@@ -100,7 +100,7 @@ test('an ID that is unknown, altered or another person’s gives one answer, and
     assert.equal(interactions(), before);
   }
   const video = await client.callTool({ name: 'gemini_analyze_video', arguments: { source: myId } });
-  assert.equal(textOf(video), 'Error: An image ID is an image, not a video. Pass it where an image is expected.');
+  assert.equal(textOf(video), 'Error: An image ID must be passed where an image is expected, not as a video.');
 });
 
 test('an image the store cannot keep is still returned, without an ID', async () => {
