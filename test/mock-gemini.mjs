@@ -367,7 +367,9 @@ export async function startMockGemini() {
       const noImage = JSON.stringify(body.input || []).includes('NOIMAGE');
       if (JSON.stringify(body.input || []).includes('SLOW')) await new Promise((r) => setTimeout(r, 1500));
       const content = [{ type: 'text', text: 'Here is your hummingbird.' }];
-      if (!noImage) content.push({ type: 'image', mime_type: 'image/jpeg', data: Buffer.from('final-image').toString('base64') });
+      // BIGIMAGE: an image larger than one stored value may be (1 MiB).
+      const image = JSON.stringify(body.input || []).includes('BIGIMAGE') ? Buffer.alloc(3 * 1024 * 1024 + 7, 'big-image') : Buffer.from('final-image');
+      if (!noImage) content.push({ type: 'image', mime_type: 'image/jpeg', data: image.toString('base64') });
       return json(res, 200, {
         id: 'int_image_1',
         status: 'completed',
