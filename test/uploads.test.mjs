@@ -4,7 +4,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { createHttpHandler, createJobStore, sweepUploads } from '../server.js';
+import { createHttpHandler, createJobStore, sweepAbandonedUploads, sweepUploads } from '../server.js';
 import { startMockGemini } from './mock-gemini.mjs';
 
 let mock;
@@ -29,23 +29,27 @@ function uploadStore({ refuse } = {}) {
     lifetime: '2 hours',
     claim({ name, sizeBytes, mimeType }) {
       if (refuse) throw new Error(refuse);
-      files.set(name, { sizeBytes, mimeType, deleteAfter: clock.now + 2 * HOUR, used: false });
+      files.set(name, { sizeBytes, mimeType, expires: clock.now + 2 * HOUR, deleteAfter: clock.now + 2 * HOUR, state: 'open' });
     },
     get(name) {
       const f = files.get(name);
-      return f && !f.lingering && f.deleteAfter > clock.now ? { mimeType: f.mimeType, sizeBytes: f.sizeBytes } : undefined;
+      return f && !f.expired && f.deleteAfter > clock.now ? { mimeType: f.mimeType, sizeBytes: f.sizeBytes } : undefined;
+    },
+    take(name) {
+      const f = files.get(name);
+      if (!f || f.expired || f.deleteAfter <= clock.now) return undefined;
+      if (f.state === 'using' || f.state === 'kept') return 'busy';
+      Object.assign(f, { state: 'using', deleteAfter: Math.max(f.deleteAfter, clock.now + HOUR / 2) });
+      return true;
     },
     settle(name, outcome) {
       const f = files.get(name);
-      if (f) Object.assign(f, { used: true, deleteAfter: clock.now + { using: HOUR / 2, done: 0, failed: HOUR, kept: 2 * HOUR }[outcome] });
+      if (!f) return;
+      if (outcome === 'released') Object.assign(f, { state: 'open', deleteAfter: f.expires });
+      else Object.assign(f, { state: outcome, used: true, deleteAfter: clock.now + { done: 0, failed: HOUR, kept: 2 * HOUR }[outcome] });
     },
     due: () => [...files].filter(([, f]) => f.deleteAfter <= clock.now).map(([name]) => name),
-    // A link nobody used may still be used: its name stays due, looked at again an hour later.
-    deleted: (name, info) => {
-      const f = files.get(name);
-      if (info?.missing && f && !f.used) Object.assign(f, { lingering: true, deleteAfter: clock.now + HOUR });
-      else files.delete(name);
-    },
+    deleted: (name) => void files.delete(name),
   };
 }
 
@@ -95,7 +99,7 @@ test('a link is opened under a name of the server’s, recorded first, and comes
   const client = await connect({ uploads: store });
   const { text, name, url } = await link(client);
   assert.ok(name && url, text);
-  assert.deepEqual(store.files.get(name), { sizeBytes: 2048, mimeType: 'video/mp4', deleteAfter: store.clock.now + 2 * HOUR, used: false });
+  assert.deepEqual(store.files.get(name), { sizeBytes: 2048, mimeType: 'video/mp4', expires: store.clock.now + 2 * HOUR, deleteAfter: store.clock.now + 2 * HOUR, state: 'open' });
   const start = mock.requests.filter((r) => r.path === '/upload/v1beta/files' && r.headers['x-goog-upload-command'] === 'start').at(-1);
   assert.deepEqual([start.body.file, start.headers['x-goog-upload-header-content-length'], start.headers['x-goog-api-key']], [{ name }, '2048', 'shared-key-for-tests']);
   assert.ok(!text.includes('shared-key-for-tests'));
@@ -178,8 +182,7 @@ test('a file never analyzed is deleted after its time, by a host’s sweep with 
   store.clock.now += 2 * HOUR;
   await sweepUploads({ apiKey: 'shared-key-for-tests', baseUrl: mock.url, uploads: store });
   assert.ok(!store.files.has(uploaded.name) && !mock.files.has(uploaded.name));
-  // Nothing was uploaded to the unused one yet: its name stays, to look again.
-  assert.equal(store.files.get(unused.name).lingering, true);
+  assert.ok(!store.files.has(unused.name));
 });
 
 test('counting tokens does not use the file up', async () => {
@@ -194,19 +197,43 @@ test('counting tokens does not use the file up', async () => {
   assert.ok(!mock.files.has(name));
 });
 
-test('a link used after its time, which a sweep found empty, is still looked at and its file deleted', async () => {
+test('the scheduled sweep deletes, among all files, only this server’s uploads past their time', async () => {
   const store = uploadStore();
   const client = await connect({ uploads: store });
-  const late = await link(client);
-  store.clock.now += 2 * HOUR;
-  await sweepUploads({ apiKey: 'shared-key-for-tests', baseUrl: mock.url, uploads: store });
-  assert.equal(store.files.get(late.name).lingering, true);
-  assert.equal(textOf(await client.callTool({ name: 'gemini_analyze_video', arguments: { source: late.name } })), NOT_FOUND);
-  await upload(late.url, new Uint8Array(2048));
-  assert.ok(mock.files.has(late.name));
-  store.clock.now += HOUR;
-  await sweepUploads({ apiKey: 'shared-key-for-tests', baseUrl: mock.url, uploads: store });
-  assert.ok(!mock.files.has(late.name) && !store.files.has(late.name));
+  const old = await link(client);
+  await upload(old.url, new Uint8Array(2048));
+  const fresh = await link(client);
+  await upload(fresh.url, new Uint8Array(2048));
+  // A file of someone else's making, and an upload four hours old.
+  mock.files.set('files/abc123def456', { name: 'files/abc123def456', createTime: new Date(Date.now() - 10 * HOUR).toISOString(), state: 'ACTIVE' });
+  mock.files.get(old.name).createTime = new Date(Date.now() - 4 * HOUR - 60_000).toISOString();
+  const counts = await sweepAbandonedUploads({ apiKey: 'shared-key-for-tests', baseUrl: mock.url, olderThanMs: 4 * HOUR });
+  assert.deepEqual(counts, { deleted: 1, failed: 0 });
+  assert.ok(!mock.files.has(old.name) && mock.files.has(fresh.name) && mock.files.has('files/abc123def456'));
+  mock.files.delete('files/abc123def456');
+});
+
+test('two analyses of one file: the second is told it is in use, and the first still works', async () => {
+  const store = uploadStore();
+  const client = await connect({ uploads: store, env: { GEMINI_SYNC_WAIT_SECONDS: '5' } });
+  const { name, url } = await link(client);
+  await upload(url, new Uint8Array(2048));
+  const first = client.callTool({ name: 'gemini_analyze_video', arguments: { source: name, prompt: 'SLOW' } });
+  await new Promise((r) => setTimeout(r, 200));
+  const second = await client.callTool({ name: 'gemini_analyze_video', arguments: { source: name, prompt: 'too' } });
+  assert.equal(textOf(second), 'Error: That file is being analyzed right now, and an uploaded file serves one analysis. Wait for that one to finish, or upload the file again for another question.');
+  assert.equal((await first).isError, undefined);
+  assert.ok(!mock.files.has(name));
+});
+
+test('a file asked for before it is uploaded is free again with its own time', async () => {
+  const store = uploadStore();
+  const client = await connect({ uploads: store });
+  const { name, url } = await link(client);
+  await client.callTool({ name: 'gemini_analyze_video', arguments: { source: name } });
+  assert.deepEqual([store.files.get(name).state, store.files.get(name).deleteAfter], ['open', store.clock.now + 2 * HOUR]);
+  await upload(url, new Uint8Array(2048));
+  assert.equal((await client.callTool({ name: 'gemini_analyze_video', arguments: { source: name } })).isError, undefined);
 });
 
 test('an analysis collected later with gemini_job_status deletes the file when it ends', async () => {

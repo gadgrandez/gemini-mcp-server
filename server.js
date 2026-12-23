@@ -12,7 +12,7 @@ import { registerSearchTools } from './tools/search.js';
 import { registerImageTools } from './tools/image.js';
 
 export const VERSION = '4.1.0';
-import { deleteDueUploads } from './lib/uploads.js';
+import { deleteAbandonedUploads, deleteDueUploads } from './lib/uploads.js';
 export { createJobStore };
 
 function instructions(local) {
@@ -80,9 +80,12 @@ function instructions(local) {
  *   file before its link is handed out; throws an Error the person can read to refuse it (too many waiting).
  * @property {(name: string) => { mimeType: string, sizeBytes: number } | undefined | Promise<{ mimeType: string, sizeBytes: number } | undefined>} get The person's file,
  *   or undefined when it is not theirs, never was, or its time has passed.
- * @property {(name: string, outcome: 'using' | 'done' | 'failed' | 'kept') => void | Promise<void>} settle An analysis
- *   took it (using: not due while it runs, up to the longest analysis), ended (done: delete it now; failed: keep it a
- *   while to try again) or Deep Research reads it later (kept).
+ * @property {(name: string) => true | 'busy' | undefined | Promise<true | 'busy' | undefined>} take An analysis takes
+ *   the person's file, at once: true, and it is not due while the analysis runs; 'busy' when another analysis has it;
+ *   undefined when it is not theirs or its time passed.
+ * @property {(name: string, outcome: 'released' | 'done' | 'failed' | 'kept') => void | Promise<void>} settle The
+ *   analysis that took it found it not uploaded yet (released: free again, with its own time), ended (done: delete it
+ *   now; failed: keep it a while to try again) or is Deep Research, which reads it later (kept).
  * @property {() => string[] | Promise<string[]>} due Names to delete from Google now.
  * @property {(name: string, info?: { missing: true }) => void | Promise<void>} deleted Google no longer has it: deleted
  *   now, or `missing` when Google had no such file (never uploaded, or gone). A link nobody used may still be used, so
@@ -173,6 +176,18 @@ export async function sweepUploads({ apiKey, baseUrl, env = {}, uploads }) {
   } catch {
     // Due files stay due.
   }
+}
+
+/**
+ * Deletes every upload this server created (files/<32 hex>) more than `olderThanMs` ago, whoever it belongs to, for a
+ * host's scheduled task with its own key: past the longest any can still be in use. Returns counts, never names.
+ *
+ * @param {{ apiKey: string, baseUrl?: string, env?: Record<string, string|undefined>, olderThanMs: number }} options
+ * @returns {Promise<{ deleted: number, failed: number }>}
+ */
+export async function sweepAbandonedUploads({ apiKey, baseUrl, env = {}, olderThanMs }) {
+  const config = buildConfig(env);
+  return deleteAbandonedUploads(createClient(apiKey, config, baseUrl ?? env.GEMINI_BASE_URL), { olderThanMs });
 }
 
 /**

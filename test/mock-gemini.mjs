@@ -491,6 +491,7 @@ export async function startMockGemini() {
         uri: `https://generativelanguage.googleapis.com/v1beta/${name}`,
         sizeBytes: String(upload.received),
         state: 'PROCESSING',
+        createTime: new Date().toISOString(),
       };
       files.set(name, file);
       return json(res, 200, { file }, { 'x-goog-upload-status': 'final' });
