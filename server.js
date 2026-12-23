@@ -119,6 +119,8 @@ function instructions(local) {
  *   them, with the tools each one works with. Tools left out accept any model ID, as without the option.
  * @param {string[]} [options.refusedHosts] Host names (and their subdomains) never opened to find a link's file
  *   type, besides private and local addresses, which never are: the host's own, for example.
+ * @param {(address: string) => boolean} [options.publicAddress] Hosts with a rule of their own for which addresses are
+ *   public: it replaces the built-in one when a link is opened to find its file type (refusedHosts still apply).
  * @param {typeof fetch} [options.fetch] Opens links whose file type their name does not give; the global fetch
  *   when omitted.
  * @param {UploadStore} [options.uploads] Hosted servers: lets the person upload a large file from their own computer
@@ -128,7 +130,7 @@ function instructions(local) {
  *   edit one next: each comes with an ID that references (and any image source) accepts. Without it, images come
  *   without an ID, as before.
  */
-export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage, models, refusedHosts = [], fetch, images, uploads } = {}) {
+export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage, models, refusedHosts = [], publicAddress, fetch, images, uploads } = {}) {
   const config = buildConfig(env);
   const ctx = {
     ai: createClient(apiKey, config, baseUrl ?? env.GEMINI_BASE_URL),
@@ -138,6 +140,7 @@ export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJo
     reportUsage: createUsageReporter(onUsage),
     models: offeredModels(models),
     refusedHosts: refusedHosts.map((host) => String(host).toLowerCase()),
+    publicAddress,
     fetch: fetch ?? ((...args) => globalThis.fetch(...args)),
     images,
     // Hosted servers only: a local one uploads from disk itself.
