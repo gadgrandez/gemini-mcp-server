@@ -11,8 +11,11 @@ import { registerJobTools } from './tools/jobs.js';
 import { registerSearchTools } from './tools/search.js';
 import { registerImageTools } from './tools/image.js';
 
-export const VERSION = '4.1.0';
 import { deleteAbandonedUploads, deleteDueUploads } from './lib/uploads.js';
+import pkg from './package.json' with { type: 'json' };
+
+/** The package's version, written only in package.json. */
+export const VERSION = pkg.version;
 export { createJobStore };
 
 function instructions(local) {
