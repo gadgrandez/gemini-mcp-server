@@ -98,7 +98,7 @@ function instructions(local) {
  * @property {number | null} fps Frames per second of static processing (1 unless the agent chose); null otherwise.
  * @property {number} output_cap The max_output_tokens that will be sent; 8192 when the limits name none.
  * @property {'static' | 'agentic' | null} processing The processing that will run.
- * @property {{ enforced: false, tokens: null }} [agentic_cap] Agentic video has no input cap at Google; absent otherwise.
+ * @property {{ enforced: false, tokens: null } | null} agentic_cap Agentic video has no input cap at Google.
  * @property {{ kind: 'search_query' | 'image_output' | 'embedding_input', max: number | null, enforced: boolean }[]} extras
  *   What the call may add beyond its tokens.
  * @property {boolean} enforced_input Whether the input cannot exceed input_tokens (static video).
