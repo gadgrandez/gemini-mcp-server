@@ -113,8 +113,8 @@ test('processing=agentic, which the gateway sends when the balance covers agenti
 
 // max_input_tokens: the video is counted again, as it will be sent, right before the call (the mock's 19 s video: video
 // 1,292, audio 609, text 24 = 1,925 tokens at 1 frame a second).
-const OVER = (tokens, max) => `This video would read about ${tokens} input tokens, more than this call’s limit of ${max}, so it wasn’t sent and nothing was charged.`;
-const UNCHECKED = 'The video couldn’t be measured against this call’s limit, so it wasn’t sent and nothing was charged. Try again in a moment.';
+const OVER = (tokens, max) => `This video would read about ${tokens.toLocaleString('en-US')} input tokens, more than this call’s limit of ${max.toLocaleString('en-US')}, so it wasn’t sent. Try again with a shorter clip (startOffset and endOffset), fewer frames per second (fps) or a lower resolution (resolution).`;
+const UNCHECKED = 'The video’s size couldn’t be checked before sending it, so it wasn’t sent. Try again in a moment.';
 
 test('max_input_tokens under the video’s count sends nothing to Google, and the report says nothing was billed', async () => {
   const over = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'static' }, { maxInputTokens: 1924, processing: 'static' });
@@ -138,7 +138,7 @@ test('the count before the call is of what is sent: the clip, the frames per sec
   // Two frames a second read the video twice: 2,584 + 609 + 24 = 3,217.
   const fps = await call('gemini_analyze_video', { source: YOUTUBE, fps: 2 }, { maxInputTokens: 3000, processing: 'static' });
   assert.equal(fps.request, undefined);
-  assert.match(fps.text, /about 3217 input tokens/);
+  assert.match(fps.text, /about 3,217 input tokens/);
   // The limits' resolution is sent and counted, whatever the agent asked.
   const high = await call('gemini_analyze_video', { source: YOUTUBE, resolution: 'low' }, { maxInputTokens: 5000, resolution: 'high', processing: 'static' });
   assert.equal(high.request.input[0].resolution, 'high');
@@ -159,11 +159,24 @@ test('a video that can’t be counted under max_input_tokens is not sent; a fail
   const link = await call('gemini_analyze_video', { source: 'https://example.com/clip.mp4' }, { maxInputTokens: 5000, processing: 'static' });
   assert.equal(link.request, undefined);
   assert.equal(link.counts.length, 0);
-  assert.match(link.text, /couldn’t be measured/);
+  assert.match(link.text, /size couldn’t be checked/);
   // A video Google won't open is said to be so.
   const missing = await call('gemini_analyze_video', { source: 'https://www.youtube.com/watch?v=missing19' }, { maxInputTokens: 5000, processing: 'static' });
   assert.equal(missing.request, undefined);
-  assert.match(missing.text, /Gemini can’t open this video/);
+  assert.match(missing.text, /Gemini can’t open this video \(it may be private, removed or a live stream\), so it wasn’t sent\. Use a public video that isn’t a live stream\./);
+});
+
+test('ultra_high, which Google refuses for video (measured 2026-12-31), is refused before Google, asked or in the limits', async () => {
+  // Asked by the agent: the tool's schema doesn't offer it.
+  const asked = await call('gemini_analyze_video', { source: YOUTUBE, resolution: 'ultra_high' });
+  assert.equal(asked.isError, true);
+  assert.equal(asked.request, undefined);
+  // Named in the host's limits: refused with its own message.
+  const limited = await call('gemini_analyze_video', { source: YOUTUBE }, { resolution: 'ultra_high', processing: 'static' });
+  assert.equal(limited.isError, true);
+  assert.equal(limited.request, undefined);
+  assert.equal(limited.counts.length, 0);
+  assert.match(limited.text, /Video can’t use resolution "ultra_high", so it wasn’t sent\. Try again with resolution "high"\./);
 });
 
 test('without max_input_tokens nothing is counted before the call, as before', async () => {
@@ -236,12 +249,35 @@ test('a tool the quote does not count reports its input as unknown, and the defa
   ]);
 });
 
-test('a failure of Google’s own after the request was taken is not unbilled', async () => {
-  const chat = await call('gemini_chat', { prompt: 'OVERLOADED' });
+test('Google failing on its side (5xx) before anything streamed is unbilled, as its billing page says', async () => {
+  // https://ai.google.dev/gemini-api/docs/billing: «HTTP 4xx or 5xx error: not billed».
+  const before = mock.requests.filter((r) => r.path.endsWith('/interactions')).length;
+  const chat = await call('gemini_chat', { prompt: 'OVERLOADED' }, { maxOutputTokens: 1024 });
   assert.equal(chat.isError, true);
-  assert.equal(chat.reports.length, 1);
-  assert.equal(chat.reports[0].billed, undefined);
-  assert.deepEqual(chat.reports[0], { tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', searchQueries: 0, counted_input_tokens: null, output_tokens: 0, output_cap: 8192 });
+  assert.deepEqual(chat.reports, [{ tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', billed: false, searchQueries: 0 }]);
+  // Under limits the SDK doesn't try again: one request.
+  assert.equal(mock.requests.filter((r) => r.path.endsWith('/interactions')).length - before, 1);
+});
+
+test('under limits a call is one request: no automatic continuation, no retries by the SDK', async () => {
+  const seen = [];
+  const ai = {
+    interactions: {
+      create: async (request, options) => {
+        seen.push({ request, options });
+        return (async function* () {
+          yield { event_type: 'interaction.completed', interaction: { id: 'i', status: 'completed', usage: { total_input_tokens: 5, total_output_tokens: 1 } } };
+        })();
+      },
+    },
+  };
+  const ctx = (limits) => ({ ai, config: { store: false, timeoutMs: 1000 }, reportUsage: async () => {}, reportsUsage: true, apiKey: 'k', baseUrl: mock.url, ...(limits ? { limits } : {}) });
+  await runInteraction(ctx({ maxOutputTokens: 1024 }), { model: 'gemini-3.8-flash', input: [] }, { tool: 'gemini_chat' });
+  assert.equal(seen[0].request.automatic_continuation, false);
+  assert.deepEqual(seen[0].options.retries, { strategy: 'none' });
+  await runInteraction(ctx(undefined), { model: 'gemini-3.8-flash', input: [] }, { tool: 'gemini_chat' });
+  assert.equal('automatic_continuation' in seen[1].request, false);
+  assert.equal('retries' in seen[1].options, false);
 });
 
 test('an input count that fails leaves its field null', async () => {

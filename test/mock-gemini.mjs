@@ -406,7 +406,8 @@ export async function startMockGemini() {
       // nodetails.
       const uri = (counted.contents?.[0]?.parts || []).find((p) => p.fileData)?.fileData?.fileUri || '';
       if (uri.includes('missing') || uri.includes('deadbeef')) return json(res, 400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } });
-      if (uri.includes('slow')) await new Promise((r) => setTimeout(r, 1000));
+      if (uri.includes('veryslow')) await new Promise((r) => setTimeout(r, 2500));
+      else if (uri.includes('slow')) await new Promise((r) => setTimeout(r, 1000));
       // down: Google failing every count; flaky: failing the first count of each address, answering the next.
       if (uri.includes('down')) return json(res, 503, { error: { code: 503, status: 'UNAVAILABLE', message: 'The service is currently unavailable.' } });
       if (uri.includes('flaky')) {
@@ -419,8 +420,14 @@ export async function startMockGemini() {
       const full = 609 / 32;
       const at = (v, fallback) => (v === undefined ? fallback : Math.min(Number(String(v).replace(/s$/, '')), full));
       const share = (at(meta.endOffset, full) - at(meta.startOffset, 0)) / full;
-      const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: Math.round(1292 * (meta.fps ?? 1) * share) }];
-      if (!uri.includes('noaudio')) details.push({ modality: 'AUDIO', tokenCount: Math.round(609 * share) });
+      // An uploaded file's clip that doesn't start at 0 comes back without its frames, as Google counted it on 2026-12-31.
+      const framesLost = uri.includes('/files/') && at(meta.startOffset, 0) > 0;
+      const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: framesLost ? 0 : Math.round(1292 * (meta.fps ?? 1) * share) }];
+      // shortaudio: a soundtrack that stops at 5 s, as the test pattern measured on 2026-12-31.
+      if (uri.includes('shortaudio')) {
+        const heard = Math.max(0, Math.min(at(meta.endOffset, full), 5) - at(meta.startOffset, 0));
+        if (heard > 0) details.push({ modality: 'AUDIO', tokenCount: Math.round(32 * heard) });
+      } else if (!uri.includes('noaudio')) details.push({ modality: 'AUDIO', tokenCount: Math.round(609 * share) });
       const totalTokens = details.reduce((sum, d) => sum + d.tokenCount, 0);
       return json(res, 200, uri.includes('nodetails') ? { totalTokens } : { totalTokens, promptTokensDetails: details });
     }

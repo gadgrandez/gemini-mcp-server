@@ -37,6 +37,19 @@ function resolutionField(config) {
     );
 }
 
+/** gemini_analyze_video's resolutions: Google refuses ultra_high for video (400, measured 2026-12-31). */
+const VIDEO_RESOLUTIONS = MEDIA_RESOLUTIONS.filter((r) => r !== 'ultra_high');
+
+function videoResolutionField(config) {
+  return z
+    .enum(VIDEO_RESOLUTIONS)
+    .optional()
+    .describe(
+      `Tokens spent per video frame (default: ${config.mediaResolution === 'ultra_high' ? 'high' : config.mediaResolution}). ` +
+        'Raise it to read small text or fine detail; lower it for long footage.',
+    );
+}
+
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 
 function generationConfig(config, thinkingLevel, limits) {
@@ -105,7 +118,7 @@ function videoArguments(ctx) {
       .max(24)
       .optional()
       .describe('Frames sampled per second, up to 24 (static processing; default 1)'),
-    resolution: resolutionField(ctx.config),
+    resolution: videoResolutionField(ctx.config),
     ...commonFields(ctx, 'gemini_analyze_video'),
   });
 }
@@ -133,7 +146,7 @@ async function overInputLimit(ctx, source, plan) {
   if (max === undefined) return undefined;
   const part = await countedPart(ctx, source);
   if (!part) return INPUT_UNCHECKED_LINE;
-  const count = await countVideo(ctx, { part, plan, rejectable: isYouTube(source) });
+  const count = await countVideo(ctx, { part, plan, rejectable: isYouTube(source), upload: !isYouTube(source) });
   if (count.rejected) return VIDEO_UNAVAILABLE_LINE;
   if (count.input_tokens === null) return INPUT_UNCHECKED_LINE;
   return count.input_tokens > max ? inputOverLine(count.input_tokens, max) : undefined;
@@ -155,7 +168,7 @@ export async function quoteVideo(ctx, args) {
   }
   if (!plan) return uncountedQuote('gemini_analyze_video', ctx.limits);
   const part = await countedPart(ctx, parsed.data.source);
-  const counted = part ? await countVideo(ctx, { part, plan, rejectable: isYouTube(parsed.data.source) }) : { input_tokens: null, counted_by: 'none', duration_seconds: null };
+  const counted = part ? await countVideo(ctx, { part, plan, rejectable: isYouTube(parsed.data.source), upload: !isYouTube(parsed.data.source) }) : { input_tokens: null, counted_by: 'none', duration_seconds: null };
   return {
     input_tokens: counted.input_tokens,
     counted_by: counted.counted_by,
