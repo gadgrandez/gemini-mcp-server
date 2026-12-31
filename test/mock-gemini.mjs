@@ -406,7 +406,8 @@ export async function startMockGemini() {
       // nodetails.
       const uri = (counted.contents?.[0]?.parts || []).find((p) => p.fileData)?.fileData?.fileUri || '';
       if (uri.includes('missing') || uri.includes('deadbeef')) return json(res, 400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } });
-      if (uri.includes('slow')) await new Promise((r) => setTimeout(r, 1000));
+      if (uri.includes('veryslow')) await new Promise((r) => setTimeout(r, 2500));
+      else if (uri.includes('slow')) await new Promise((r) => setTimeout(r, 1000));
       // down: Google failing every count; flaky: failing the first count of each address, answering the next.
       if (uri.includes('down')) return json(res, 503, { error: { code: 503, status: 'UNAVAILABLE', message: 'The service is currently unavailable.' } });
       if (uri.includes('flaky')) {

@@ -236,12 +236,35 @@ test('a tool the quote does not count reports its input as unknown, and the defa
   ]);
 });
 
-test('a failure of Google’s own after the request was taken is not unbilled', async () => {
-  const chat = await call('gemini_chat', { prompt: 'OVERLOADED' });
+test('Google failing on its side (5xx) before anything streamed is unbilled, as its billing page says', async () => {
+  // https://ai.google.dev/gemini-api/docs/billing: «HTTP 4xx or 5xx error: not billed».
+  const before = mock.requests.filter((r) => r.path.endsWith('/interactions')).length;
+  const chat = await call('gemini_chat', { prompt: 'OVERLOADED' }, { maxOutputTokens: 1024 });
   assert.equal(chat.isError, true);
-  assert.equal(chat.reports.length, 1);
-  assert.equal(chat.reports[0].billed, undefined);
-  assert.deepEqual(chat.reports[0], { tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', searchQueries: 0, counted_input_tokens: null, output_tokens: 0, output_cap: 8192 });
+  assert.deepEqual(chat.reports, [{ tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', billed: false, searchQueries: 0 }]);
+  // Under limits the SDK doesn't try again: one request.
+  assert.equal(mock.requests.filter((r) => r.path.endsWith('/interactions')).length - before, 1);
+});
+
+test('under limits a call is one request: no automatic continuation, no retries by the SDK', async () => {
+  const seen = [];
+  const ai = {
+    interactions: {
+      create: async (request, options) => {
+        seen.push({ request, options });
+        return (async function* () {
+          yield { event_type: 'interaction.completed', interaction: { id: 'i', status: 'completed', usage: { total_input_tokens: 5, total_output_tokens: 1 } } };
+        })();
+      },
+    },
+  };
+  const ctx = (limits) => ({ ai, config: { store: false, timeoutMs: 1000 }, reportUsage: async () => {}, reportsUsage: true, apiKey: 'k', baseUrl: mock.url, ...(limits ? { limits } : {}) });
+  await runInteraction(ctx({ maxOutputTokens: 1024 }), { model: 'gemini-3.8-flash', input: [] }, { tool: 'gemini_chat' });
+  assert.equal(seen[0].request.automatic_continuation, false);
+  assert.deepEqual(seen[0].options.retries, { strategy: 'none' });
+  await runInteraction(ctx(undefined), { model: 'gemini-3.8-flash', input: [] }, { tool: 'gemini_chat' });
+  assert.equal('automatic_continuation' in seen[1].request, false);
+  assert.equal('retries' in seen[1].options, false);
 });
 
 test('an input count that fails leaves its field null', async () => {

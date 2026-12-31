@@ -4,7 +4,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { quote } from '../server.js';
-import { COUNT_TIMEOUT_MS } from '../lib/quote.js';
+import { COUNT_TIMEOUT_MS, COUNT_TRY_MS } from '../lib/quote.js';
 import { startMockGemini } from './mock-gemini.mjs';
 
 let mock;
@@ -78,11 +78,11 @@ const video = (seconds, fps = 1) => Math.round(1292 * fps * (seconds / FULL));
 const audio = (seconds) => Math.round(609 * (seconds / FULL));
 const lastMetadata = () => counts().at(-1).body.generateContentRequest.contents[0].parts[0].videoMetadata;
 
-test('a clip and its frames per second go to countTokens as the call sends them, and its length is its audio over 32', async () => {
+test('a clip and its frames per second go to countTokens as the call sends them; its length is its ends, or its audio', async () => {
   assert.deepEqual(await ask({ source: YOUTUBE, startOffset: '00:04', endOffset: 10 }), {
     ...STATIC,
     counted_by: 'clip',
-    duration_seconds: audio(6) / 32,
+    duration_seconds: 6,
     input_tokens: 24 + video(6) + audio(6),
   });
   assert.deepEqual(lastMetadata(), { startOffset: '4s', endOffset: '10s' });
@@ -94,11 +94,26 @@ test('a clip and its frames per second go to countTokens as the call sends them,
     input_tokens: 24 + video(FULL - 15, 2) + audio(FULL - 15),
   });
   assert.deepEqual(lastMetadata(), { startOffset: '15s', fps: 2 });
-  // An end past the video ends with it.
-  assert.deepEqual(await ask({ source: YOUTUBE, endOffset: 60 }), { ...STATIC, counted_by: 'clip' });
+  // An end past the video: Google counts up to the video's end, and the length stays the ends asked (an upper bound).
+  assert.deepEqual(await ask({ source: YOUTUBE, endOffset: 60 }), { ...STATIC, counted_by: 'clip', duration_seconds: 60 });
   // Agentic sends no metadata, and none is counted.
   await ask({ source: YOUTUBE });
   assert.equal(lastMetadata(), undefined);
+});
+
+test('a clip that runs backwards, or from a negative point, is refused, never counted as almost nothing', async () => {
+  for (const args of [{ startOffset: 60, endOffset: 30 }, { startOffset: 30, endOffset: 30 }, { startOffset: -5, endOffset: 10 }, { endOffset: -1 }, { endOffset: 0 }]) {
+    const before = counts().length;
+    const q = await ask({ source: YOUTUBE, ...args });
+    assert.equal(q.counted_by, 'none', JSON.stringify(args));
+    assert.equal(counts().length, before, 'Google was asked to count a refused clip');
+  }
+});
+
+test('a clip with an end has its ends for length, even when its audio is shorter', async () => {
+  // A video with a short soundtrack: 30 s of clip, whatever its audio says.
+  assert.equal((await ask({ source: 'https://www.youtube.com/watch?v=noaudio', startOffset: 0, endOffset: 9 })).duration_seconds, 9);
+  assert.equal((await ask({ source: YOUTUBE, startOffset: 2, endOffset: 11 })).duration_seconds, 9);
 });
 
 test('a video without audio has its length from the clip’s ends, or none', async () => {
@@ -137,8 +152,15 @@ test('a count that takes too long is given up: nothing counted, nothing rejected
   assert.deepEqual(q, { ...STATIC, input_tokens: null, counted_by: 'none', duration_seconds: null });
 });
 
-test('both tries of a count share one wait, under the 5 s the gateway waits for a quote', async () => {
-  assert.equal(COUNT_TIMEOUT_MS, 4000);
+test('each try of a count waits at most 1.9 s, and both fit under the 5 s the gateway waits for a quote', async () => {
+  assert.equal(COUNT_TIMEOUT_MS, 3800);
+  assert.equal(COUNT_TRY_MS, 1900);
+  const tries = counts().length;
+  const t0 = Date.now();
+  const late = await ask({ source: 'https://www.youtube.com/watch?v=veryslow', processing: 'static' }, { timeoutMs: COUNT_TIMEOUT_MS });
+  assert.equal(late.counted_by, 'none');
+  assert.equal(counts().length - tries, 2);
+  assert.ok(Date.now() - t0 < 4300, `the quote took ${Date.now() - t0} ms`);
   // A count that takes the whole wait leaves no time for a second: one count, given up at the wait.
   const before = counts().length;
   const started = Date.now();
