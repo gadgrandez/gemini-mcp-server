@@ -413,8 +413,14 @@ export async function startMockGemini() {
         flakyCounts.set(uri, (flakyCounts.get(uri) ?? 0) + 1);
         if (flakyCounts.get(uri) % 2 === 1) return json(res, 503, { error: { code: 503, status: 'UNAVAILABLE', message: 'The service is currently unavailable.' } });
       }
-      const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: 1292 }];
-      if (!uri.includes('noaudio')) details.push({ modality: 'AUDIO', tokenCount: 609 });
+      // Its videoMetadata counts as Google counts it (measured 2026-12-31): fps multiplies the video, a clip takes its
+      // share of video and audio.
+      const meta = (counted.contents?.[0]?.parts || []).find((p) => p.fileData)?.videoMetadata || {};
+      const full = 609 / 32;
+      const at = (v, fallback) => (v === undefined ? fallback : Math.min(Number(String(v).replace(/s$/, '')), full));
+      const share = (at(meta.endOffset, full) - at(meta.startOffset, 0)) / full;
+      const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: Math.round(1292 * (meta.fps ?? 1) * share) }];
+      if (!uri.includes('noaudio')) details.push({ modality: 'AUDIO', tokenCount: Math.round(609 * share) });
       const totalTokens = details.reduce((sum, d) => sum + d.tokenCount, 0);
       return json(res, 200, uri.includes('nodetails') ? { totalTokens } : { totalTokens, promptTokensDetails: details });
     }
