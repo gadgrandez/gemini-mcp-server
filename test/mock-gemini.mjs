@@ -421,7 +421,11 @@ export async function startMockGemini() {
       const at = (v, fallback) => (v === undefined ? fallback : Math.min(Number(String(v).replace(/s$/, '')), full));
       const share = (at(meta.endOffset, full) - at(meta.startOffset, 0)) / full;
       const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: Math.round(1292 * (meta.fps ?? 1) * share) }];
-      if (!uri.includes('noaudio')) details.push({ modality: 'AUDIO', tokenCount: Math.round(609 * share) });
+      // shortaudio: a soundtrack that stops at 5 s, as the test pattern measured on 2026-12-31.
+      if (uri.includes('shortaudio')) {
+        const heard = Math.max(0, Math.min(at(meta.endOffset, full), 5) - at(meta.startOffset, 0));
+        if (heard > 0) details.push({ modality: 'AUDIO', tokenCount: Math.round(32 * heard) });
+      } else if (!uri.includes('noaudio')) details.push({ modality: 'AUDIO', tokenCount: Math.round(609 * share) });
       const totalTokens = details.reduce((sum, d) => sum + d.tokenCount, 0);
       return json(res, 200, uri.includes('nodetails') ? { totalTokens } : { totalTokens, promptTokensDetails: details });
     }

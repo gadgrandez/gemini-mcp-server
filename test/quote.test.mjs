@@ -101,6 +101,14 @@ test('a clip and its frames per second go to countTokens as the call sends them;
   assert.equal(lastMetadata(), undefined);
 });
 
+test('a video at ultra_high, which Google refuses, is not counted, and never taken for an unavailable video', async () => {
+  const before = counts().length;
+  const q = await ask({ source: YOUTUBE, processing: 'static', resolution: 'ultra_high' });
+  assert.equal(q.counted_by, 'none');
+  assert.equal(q.rejected, undefined);
+  assert.equal(counts().length, before);
+});
+
 test('a clip that runs backwards, or from a negative point, is refused, never counted as almost nothing', async () => {
   for (const args of [{ startOffset: 60, endOffset: 30 }, { startOffset: 30, endOffset: 30 }, { startOffset: -5, endOffset: 10 }, { endOffset: -1 }, { endOffset: 0 }]) {
     const before = counts().length;
@@ -108,6 +116,14 @@ test('a clip that runs backwards, or from a negative point, is refused, never co
     assert.equal(q.counted_by, 'none', JSON.stringify(args));
     assert.equal(counts().length, before, 'Google was asked to count a refused clip');
   }
+});
+
+test('a video whose audio is shorter than it: a clip after the audio ends is counted whole and has its ends for length', async () => {
+  const source = 'https://www.youtube.com/watch?v=shortaudio';
+  // From 10 to 18 s there is no sound: Google counts the frames, and the length is the clip's, not 0.
+  assert.deepEqual(await ask({ source, startOffset: 10, endOffset: 18 }), { ...STATIC, counted_by: 'clip', duration_seconds: 8, input_tokens: 24 + video(8) });
+  // A clip that ends in the sound counts its share of it.
+  assert.deepEqual(await ask({ source, startOffset: 0, endOffset: 4 }), { ...STATIC, counted_by: 'clip', duration_seconds: 4, input_tokens: 24 + video(4) + 128 });
 });
 
 test('a clip with an end has its ends for length, even when its audio is shorter', async () => {
