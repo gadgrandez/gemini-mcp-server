@@ -148,7 +148,8 @@ export async function quoteVideo(ctx, args) {
     fps: plan.mode === 'static' ? (plan.fps ?? 1) : null,
     output_cap: outputCap(ctx.limits),
     processing: plan.mode,
-    agentic_cap: plan.mode === 'agentic' ? { enforced: false, tokens: null } : null,
+    // Only for agentic: the gateway reads a quote strictly, and a field that says nothing is no field at all.
+    ...(plan.mode === 'agentic' ? { agentic_cap: { enforced: false, tokens: null } } : {}),
     extras: [],
     enforced_input: plan.mode === 'static',
     ...(counted.rejected ? { rejected: counted.rejected } : {}),

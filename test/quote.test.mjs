@@ -27,7 +27,6 @@ const STATIC = {
   fps: 1,
   output_cap: 8192,
   processing: 'static',
-  agentic_cap: null,
   extras: [],
   enforced_input: true,
 };
@@ -175,8 +174,7 @@ test('other tools are not counted yet: what they may add is named, unenforced', 
     fps: null,
     output_cap: 8192,
     processing: null,
-    agentic_cap: null,
-    extras: [],
+      extras: [],
     enforced_input: false,
   };
   const of = (tool, limits) => quote({ apiKey: 'quote-key', baseUrl: mock.url, tool, arguments: { prompt: 'x' }, limits });
