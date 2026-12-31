@@ -146,7 +146,7 @@ async function overInputLimit(ctx, source, plan) {
   if (max === undefined) return undefined;
   const part = await countedPart(ctx, source);
   if (!part) return INPUT_UNCHECKED_LINE;
-  const count = await countVideo(ctx, { part, plan, rejectable: isYouTube(source) });
+  const count = await countVideo(ctx, { part, plan, rejectable: isYouTube(source), upload: !isYouTube(source) });
   if (count.rejected) return VIDEO_UNAVAILABLE_LINE;
   if (count.input_tokens === null) return INPUT_UNCHECKED_LINE;
   return count.input_tokens > max ? inputOverLine(count.input_tokens, max) : undefined;
@@ -168,7 +168,7 @@ export async function quoteVideo(ctx, args) {
   }
   if (!plan) return uncountedQuote('gemini_analyze_video', ctx.limits);
   const part = await countedPart(ctx, parsed.data.source);
-  const counted = part ? await countVideo(ctx, { part, plan, rejectable: isYouTube(parsed.data.source) }) : { input_tokens: null, counted_by: 'none', duration_seconds: null };
+  const counted = part ? await countVideo(ctx, { part, plan, rejectable: isYouTube(parsed.data.source), upload: !isYouTube(parsed.data.source) }) : { input_tokens: null, counted_by: 'none', duration_seconds: null };
   return {
     input_tokens: counted.input_tokens,
     counted_by: counted.counted_by,

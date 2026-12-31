@@ -420,7 +420,9 @@ export async function startMockGemini() {
       const full = 609 / 32;
       const at = (v, fallback) => (v === undefined ? fallback : Math.min(Number(String(v).replace(/s$/, '')), full));
       const share = (at(meta.endOffset, full) - at(meta.startOffset, 0)) / full;
-      const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: Math.round(1292 * (meta.fps ?? 1) * share) }];
+      // An uploaded file's clip that doesn't start at 0 comes back without its frames, as Google counted it on 2026-12-31.
+      const framesLost = uri.includes('/files/') && at(meta.startOffset, 0) > 0;
+      const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: framesLost ? 0 : Math.round(1292 * (meta.fps ?? 1) * share) }];
       // shortaudio: a soundtrack that stops at 5 s, as the test pattern measured on 2026-12-31.
       if (uri.includes('shortaudio')) {
         const heard = Math.max(0, Math.min(at(meta.endOffset, full), 5) - at(meta.startOffset, 0));

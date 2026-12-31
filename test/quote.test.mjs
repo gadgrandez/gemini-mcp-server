@@ -94,8 +94,9 @@ test('a clip and its frames per second go to countTokens as the call sends them;
     input_tokens: 24 + video(FULL - 15, 2) + audio(FULL - 15),
   });
   assert.deepEqual(lastMetadata(), { startOffset: '15s', fps: 2 });
-  // An end past the video: Google counts up to the video's end, and the length stays the ends asked (an upper bound).
-  assert.deepEqual(await ask({ source: YOUTUBE, endOffset: 60 }), { ...STATIC, counted_by: 'clip', duration_seconds: 60 });
+  // An end past the video: Google counts up to the video's end.
+  // The length is never more than the video: Google's audio ends with it.
+  assert.deepEqual(await ask({ source: YOUTUBE, endOffset: 60 }), { ...STATIC, counted_by: 'clip' });
   // Agentic sends no metadata, and none is counted.
   await ask({ source: YOUTUBE });
   assert.equal(lastMetadata(), undefined);
@@ -107,6 +108,37 @@ test('a video at ultra_high, which Google refuses, is not counted, and never tak
   assert.equal(q.counted_by, 'none');
   assert.equal(q.rejected, undefined);
   assert.equal(counts().length, before);
+});
+
+test('an uploaded file’s clip that doesn’t start at 0 is bounded by a clip as long from 0 plus 2 s, or the whole video', async () => {
+  const name = 'files/0123456789abcdef0123456789abcdef';
+  const uploads = { get: (n) => (n === name ? { mimeType: 'video/mp4', sizeBytes: 1000 } : undefined) };
+  // From 10 to 18 s Google counts no frames (24 + 256): the bound is 0 to 10 s, with them.
+  let before = counts().length;
+  assert.deepEqual(await ask({ source: name, startOffset: 10, endOffset: 18 }, { uploads }), { ...STATIC, counted_by: 'clip', duration_seconds: 8, input_tokens: 24 + video(10) + audio(10) });
+  assert.equal(counts().length - before, 2);
+  assert.deepEqual(counts().slice(-2).map((c) => c.body.generateContentRequest.contents[0].parts[0].videoMetadata).sort((a, b) => a.startOffset.localeCompare(b.startOffset)), [
+    { startOffset: '0s', endOffset: '10s' },
+    { startOffset: '10s', endOffset: '18s' },
+  ]);
+  // With frames per second, the bound keeps them.
+  await ask({ source: name, startOffset: 10, endOffset: 12, fps: 2 }, { uploads });
+  assert.ok(counts().slice(-2).some((c) => JSON.stringify(c.body.generateContentRequest.contents[0].parts[0].videoMetadata) === JSON.stringify({ startOffset: '0s', endOffset: '4s', fps: 2 })));
+  // Without an end, the whole video bounds it; the length is what is left of the video.
+  assert.deepEqual(await ask({ source: name, startOffset: 10 }, { uploads }), { ...STATIC, counted_by: 'clip', duration_seconds: audio(FULL - 10) / 32, input_tokens: 1925 });
+  // A clip from 0, and YouTube, are counted once, as before.
+  before = counts().length;
+  await ask({ source: name, startOffset: 0, endOffset: 8 }, { uploads });
+  await ask({ source: YOUTUBE, startOffset: 10, endOffset: 18 });
+  assert.equal(counts().length - before, 2);
+});
+
+test('an uploaded file’s shifted clip whose bound can’t be counted is not counted', async () => {
+  const name = 'files/down0123456789abcdef0123456789ab';
+  const uploads = { get: (n) => (n === name ? { mimeType: 'video/mp4', sizeBytes: 1000 } : undefined) };
+  const q = await ask({ source: name, startOffset: 10, endOffset: 18 }, { uploads });
+  assert.equal(q.counted_by, 'none');
+  assert.equal(q.input_tokens, null);
 });
 
 test('a clip that runs backwards, or from a negative point, is refused, never counted as almost nothing', async () => {
