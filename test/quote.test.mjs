@@ -4,6 +4,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { quote } from '../server.js';
+import { COUNT_TIMEOUT_MS } from '../lib/quote.js';
 import { startMockGemini } from './mock-gemini.mjs';
 
 let mock;
@@ -71,35 +72,46 @@ test('agentic video is counted as Google counts it, with no frame rate, and its 
   });
 });
 
-test('a clip is its length, and its media tokens are the whole video’s in proportion, rounded up', async () => {
+// The mock counts a clip and frames per second as Google did on 2026-12-31: its share of the 19 s video and audio.
+const FULL = 609 / 32;
+const video = (seconds, fps = 1) => Math.round(1292 * fps * (seconds / FULL));
+const audio = (seconds) => Math.round(609 * (seconds / FULL));
+const lastMetadata = () => counts().at(-1).body.generateContentRequest.contents[0].parts[0].videoMetadata;
+
+test('a clip and its frames per second go to countTokens as the call sends them, and its length is its audio over 32', async () => {
   assert.deepEqual(await ask({ source: YOUTUBE, startOffset: '00:04', endOffset: 10 }), {
     ...STATIC,
     counted_by: 'clip',
-    duration_seconds: 6,
-    input_tokens: 24 + Math.ceil((MEDIA * 6) / DURATION),
+    duration_seconds: audio(6) / 32,
+    input_tokens: 24 + video(6) + audio(6),
   });
+  assert.deepEqual(lastMetadata(), { startOffset: '4s', endOffset: '10s' });
   assert.deepEqual(await ask({ source: YOUTUBE, startOffset: 15, fps: 2 }), {
     ...STATIC,
     counted_by: 'clip',
     fps: 2,
-    duration_seconds: DURATION - 15,
-    input_tokens: 24 + Math.ceil(((2 * 1292 + 609) * (DURATION - 15)) / DURATION),
+    duration_seconds: audio(FULL - 15) / 32,
+    input_tokens: 24 + video(FULL - 15, 2) + audio(FULL - 15),
   });
+  assert.deepEqual(lastMetadata(), { startOffset: '15s', fps: 2 });
   // An end past the video ends with it.
   assert.deepEqual(await ask({ source: YOUTUBE, endOffset: 60 }), { ...STATIC, counted_by: 'clip' });
+  // Agentic sends no metadata, and none is counted.
+  await ask({ source: YOUTUBE });
+  assert.equal(lastMetadata(), undefined);
 });
 
-test('a video without audio has no known duration: a clip of it counts the whole video', async () => {
+test('a video without audio has its length from the clip’s ends, or none', async () => {
   const source = 'https://www.youtube.com/watch?v=noaudio';
   assert.deepEqual(await ask({ source, processing: 'static' }), { ...STATIC, duration_seconds: null, input_tokens: 24 + 1292 });
-  assert.deepEqual(await ask({ source, startOffset: 4, endOffset: 10 }), { ...STATIC, duration_seconds: 6, input_tokens: 24 + 1292 });
-  assert.deepEqual(await ask({ source, startOffset: 4 }), { ...STATIC, duration_seconds: null, input_tokens: 24 + 1292 });
+  assert.deepEqual(await ask({ source, startOffset: 4, endOffset: 10 }), { ...STATIC, counted_by: 'clip', duration_seconds: 6, input_tokens: 24 + video(6) });
+  assert.deepEqual(await ask({ source, startOffset: 4 }), { ...STATIC, counted_by: 'clip', duration_seconds: null, input_tokens: 24 + video(FULL - 4) });
 });
 
-test('a count without per-modality figures is an upper bound: the total, times the frame rate when above 1', async () => {
+test('a count without per-modality figures is Google’s total, frames per second included, with no known length', async () => {
   const source = 'https://www.youtube.com/watch?v=nodetails';
-  assert.deepEqual(await ask({ source, fps: 2 }), { ...STATIC, duration_seconds: null, fps: 2, input_tokens: 2 * 1925 });
-  assert.deepEqual(await ask({ source, fps: 0.5 }), { ...STATIC, duration_seconds: null, fps: 0.5, input_tokens: 1925 });
+  assert.deepEqual(await ask({ source, fps: 2 }), { ...STATIC, duration_seconds: null, fps: 2, input_tokens: 24 + 2 * 1292 + 609 });
+  assert.deepEqual(await ask({ source, fps: 0.5 }), { ...STATIC, duration_seconds: null, fps: 0.5, input_tokens: 24 + 646 + 609 });
 });
 
 test('a video Google cannot open (its 400) is rejected, with nothing counted', async () => {
@@ -123,6 +135,21 @@ test('a count that takes too long is given up: nothing counted, nothing rejected
   const q = await ask({ source: 'https://www.youtube.com/watch?v=slow', processing: 'static' }, { timeoutMs: 100 });
   assert.ok(Date.now() - started < 900, 'the quote waited for the count');
   assert.deepEqual(q, { ...STATIC, input_tokens: null, counted_by: 'none', duration_seconds: null });
+});
+
+test('both tries of a count share one wait, under the 5 s the gateway waits for a quote', async () => {
+  assert.equal(COUNT_TIMEOUT_MS, 4000);
+  // A count that takes the whole wait leaves no time for a second: one count, given up at the wait.
+  const before = counts().length;
+  const started = Date.now();
+  await ask({ source: 'https://www.youtube.com/watch?v=slowflaky', processing: 'static' }, { timeoutMs: 600 });
+  assert.ok(Date.now() - started < 1100, 'the second try went past the wait');
+  assert.equal(counts().length - before, 1);
+  // One that fails fast is asked again within it.
+  const again = counts().length;
+  const q = await ask({ source: 'https://www.youtube.com/watch?v=flakyquote', processing: 'static' });
+  assert.equal(counts().length - again, 2);
+  assert.equal(q.input_tokens, 1925);
 });
 
 test('the call’s limits shape the quote: their output cap, and static processing whatever the agent asked', async () => {
