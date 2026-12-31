@@ -1,8 +1,12 @@
 import { z } from 'zod';
 import { THINKING_LEVELS, MEDIA_RESOLUTIONS } from '../lib/config.js';
-import { resolveSource, sourceDescription } from '../lib/sources.js';
+import { isFilesApi, isYouTube, resolveSource, sourceDescription } from '../lib/sources.js';
 import { runInteraction, usageLine } from '../lib/run.js';
-import { formatWordTranscript, parseOffset } from '../lib/format.js';
+import { formatWordTranscript } from '../lib/format.js';
+import { BALANCE_LINE, INPUT_UNCHECKED_LINE, NOT_ALLOWED_LINE, VIDEO_PROMPT, VIDEO_UNAVAILABLE_LINE, inputOverLine, videoPlan } from '../lib/video.js';
+import { countVideo, outputCap, uncountedQuote } from '../lib/quote.js';
+import { uploadNameOf } from '../lib/uploads.js';
+import { cutLine, withOutputCap } from '../lib/limits.js';
 import { success, failure, withDeadline } from './result.js';
 import { modelDescription } from '../lib/models.js';
 
@@ -35,34 +39,24 @@ function resolutionField(config) {
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 
-function generationConfig(config, thinkingLevel) {
-  return { thinking_level: thinkingLevel || config.thinkingLevel };
+function generationConfig(config, thinkingLevel, limits) {
+  return withOutputCap({ thinking_level: thinkingLevel || config.thinkingLevel }, limits);
 }
 
-function finalize(result, model, notes = []) {
-  const lines = [result.text || '(empty response)'];
-  if (result.status === 'incomplete') lines.push('\n[Output was truncated at the maximum output length.]');
+/**
+ * The answer, the lines the agent must read about how it ran, and the footer. `cap` is the output cap sent, if any:
+ * an answer cut at it says so and what to ask instead; `clip` adds the clip to what to ask.
+ */
+function finalize(result, model, notes = [], { lines = [], cap, clip = false } = {}) {
+  const out = [result.text || '(empty response)'];
+  if (result.status === 'incomplete') out.push(`\n${cutLine(cap, { clip })}`);
+  for (const line of lines) out.push(`\n${line}`);
   const footer = [usageLine(result.usage, model), ...notes.filter(Boolean)];
-  lines.push(`\n---\n${footer.join('\n')}`);
-  return success(lines.join('\n'));
+  out.push(`\n---\n${footer.join('\n')}`);
+  return success(out.join('\n'));
 }
 
-// Accepts seconds (90 or "90"), "90s", "MM:SS" or "HH:MM:SS"; returns "90s".
-function toDuration(value) {
-  if (value === undefined || value === null || value === '') return undefined;
-  const raw = String(value).trim();
-  if (raw.includes(':')) {
-    const parts = raw.split(':').map(Number);
-    if (parts.some((n) => !Number.isFinite(n))) throw new Error(`Invalid timestamp "${raw}"`);
-    const seconds = parts.reduce((acc, n) => acc * 60 + n, 0);
-    return `${seconds}s`;
-  }
-  const seconds = parseOffset(raw);
-  if (seconds === undefined) throw new Error(`Invalid timestamp "${raw}"`);
-  return `${seconds}s`;
-}
-
-async function analyze(ctx, { tool, kind, source, prompt, model, thinkingLevel, mimeType, decorate }) {
+async function analyze(ctx, { tool, kind, source, prompt, model, thinkingLevel, mimeType, decorate, lines, clip, countInput }) {
   const { config } = ctx;
   const resolved = await resolveSource(ctx, kind, source, mimeType);
   // A failed analysis keeps an uploaded file a while, to try again.
@@ -70,21 +64,111 @@ async function analyze(ctx, { tool, kind, source, prompt, model, thinkingLevel, 
   try {
     const block = decorate ? decorate(resolved.block) : resolved.block;
     const modelId = model || config.model;
+    const generation = generationConfig(config, thinkingLevel, ctx.limits);
     const result = await runInteraction(
       ctx,
       {
         model: modelId,
         input: [block, { type: 'text', text: prompt }],
-        generation_config: generationConfig(config, thinkingLevel),
+        generation_config: generation,
       },
-      { tool },
+      { tool, countInput },
     );
-    const answer = finalize(result, modelId, [resolved.note]);
+    const answer = finalize(result, modelId, [resolved.note], { lines, cap: generation.max_output_tokens, clip });
     failed = false;
     return answer;
   } finally {
     await resolved.cleanup(failed);
   }
+}
+
+/** gemini_analyze_video's arguments: the tool's own schema, which the quote parses too, defaults included. */
+function videoArguments(ctx) {
+  return z.object({
+    source: z.string().describe(`${sourceDescription(ctx)}, or a public YouTube URL`),
+    prompt: z.string().default(VIDEO_PROMPT).describe('Question or instruction about the video'),
+    processing: z
+      .enum(['agentic', 'static'])
+      .optional()
+      .describe('agentic (default) or static. Clipping or fps force static.'),
+    startOffset: z
+      .union([z.string(), z.number()])
+      .optional()
+      .describe('Clip start: seconds, "90s", "MM:SS" or "HH:MM:SS" (static processing)'),
+    endOffset: z
+      .union([z.string(), z.number()])
+      .optional()
+      .describe('Clip end: seconds, "90s", "MM:SS" or "HH:MM:SS" (static processing)'),
+    fps: z
+      .number()
+      .gt(0)
+      .max(24)
+      .optional()
+      .describe('Frames sampled per second, up to 24 (static processing; default 1)'),
+    resolution: resolutionField(ctx.config),
+    ...commonFields(ctx, 'gemini_analyze_video'),
+  });
+}
+
+/**
+ * The part countTokens reads for a video source: a YouTube URL, or the person's own upload by its address. Anything
+ * else (links, gs:// files, another person's upload) is not counted.
+ */
+async function countedPart(ctx, source) {
+  if (isYouTube(source)) return { fileData: { fileUri: source.trim() } };
+  if (!isFilesApi(source) || !ctx.uploads) return undefined;
+  const name = uploadNameOf(source);
+  const entry = name ? await ctx.uploads.get(name) : undefined;
+  if (!entry) return undefined;
+  return { fileData: { fileUri: `https://generativelanguage.googleapis.com/v1beta/${name}`, mimeType: entry.mimeType } };
+}
+
+/**
+ * Why a video must not be sent under the host's `max_input_tokens`, or undefined when it may: it is counted again, as it
+ * will be sent (the same file, clip, frames per second and resolution), right before the call, so a source that changed
+ * since the quote can't read more than was reserved. A video that can't be counted is not sent either.
+ */
+async function overInputLimit(ctx, source, plan) {
+  const max = ctx.limits?.maxInputTokens;
+  if (max === undefined) return undefined;
+  const part = await countedPart(ctx, source);
+  if (!part) return INPUT_UNCHECKED_LINE;
+  const count = await countVideo(ctx, { part, plan, rejectable: isYouTube(source) });
+  if (count.rejected) return VIDEO_UNAVAILABLE_LINE;
+  if (count.input_tokens === null) return INPUT_UNCHECKED_LINE;
+  return count.input_tokens > max ? inputOverLine(count.input_tokens, max) : undefined;
+}
+
+/**
+ * The quote of a gemini_analyze_video call: its arguments as the tool parses them, run as the tool will run them
+ * under ctx.limits (lib/video.js), counted by lib/quote.js. Arguments the tool would refuse are not counted.
+ *
+ * @returns {Promise<import('../server.js').Quote>}
+ */
+export async function quoteVideo(ctx, args) {
+  const parsed = videoArguments(ctx).safeParse(args ?? {});
+  let plan;
+  try {
+    if (parsed.success) plan = videoPlan(parsed.data, ctx.config, ctx.limits);
+  } catch {
+    // The call would refuse them too.
+  }
+  if (!plan) return uncountedQuote('gemini_analyze_video', ctx.limits);
+  const part = await countedPart(ctx, parsed.data.source);
+  const counted = part ? await countVideo(ctx, { part, plan, rejectable: isYouTube(parsed.data.source) }) : { input_tokens: null, counted_by: 'none', duration_seconds: null };
+  return {
+    input_tokens: counted.input_tokens,
+    counted_by: counted.counted_by,
+    duration_seconds: counted.duration_seconds,
+    media_resolution: plan.resolution,
+    fps: plan.mode === 'static' ? (plan.fps ?? 1) : null,
+    output_cap: outputCap(ctx.limits),
+    processing: plan.mode,
+    agentic_cap: plan.mode === 'agentic' ? { enforced: false, tokens: null } : null,
+    extras: [],
+    enforced_input: plan.mode === 'static',
+    ...(counted.rejected ? { rejected: counted.rejected } : {}),
+  };
 }
 
 export function registerMediaTools(server, ctx) {
@@ -102,79 +186,45 @@ export function registerMediaTools(server, ctx) {
         'target specific moments. Agentic processing lets Gemini navigate long videos on demand; static ' +
         'processing samples frames at a fixed rate and is required for clipping (startOffset/endOffset) ' +
         'and custom fps.',
-      inputSchema: z.object({
-        source: z.string().describe(`${SOURCE_DESCRIPTION}, or a public YouTube URL`),
-        prompt: z
-          .string()
-          .default(
-            'Describe what happens in this video, with MM:SS timestamps for each key moment, and summarize what is said.',
-          )
-          .describe('Question or instruction about the video'),
-        processing: z
-          .enum(['agentic', 'static'])
-          .optional()
-          .describe('agentic (default) or static. Clipping or fps force static.'),
-        startOffset: z
-          .union([z.string(), z.number()])
-          .optional()
-          .describe('Clip start: seconds, "90s", "MM:SS" or "HH:MM:SS" (static processing)'),
-        endOffset: z
-          .union([z.string(), z.number()])
-          .optional()
-          .describe('Clip end: seconds, "90s", "MM:SS" or "HH:MM:SS" (static processing)'),
-        fps: z
-          .number()
-          .gt(0)
-          .max(24)
-          .optional()
-          .describe('Frames sampled per second, up to 24 (static processing; default 1)'),
-        resolution,
-        ...commonFields(ctx, 'gemini_analyze_video'),
-      }),
+      inputSchema: videoArguments(ctx),
       annotations: READ_ONLY,
     },
-    async (
-      {
-        source,
-        prompt,
-        processing,
-        startOffset,
-        endOffset,
-        fps,
-        resolution: res,
-        model,
-        thinkingLevel,
-        mimeType,
-      },
-      extra,
-    ) =>
+    async (args, extra) =>
       withDeadline(ctx, extra, 'Gemini is watching the video', async () => {
         try {
-          const start = toDuration(startOffset);
-          const end = toDuration(endOffset);
-          const needsStatic = start !== undefined || end !== undefined || fps !== undefined;
-          if (processing === 'agentic' && needsStatic) {
-            throw new Error('startOffset, endOffset and fps require processing "static"');
+          const plan = videoPlan(args, config, ctx.limits);
+          // Over the host's input limit nothing goes to Google, and the report says nothing was billed.
+          const refusal = await overInputLimit(ctx, args.source, plan);
+          if (refusal) {
+            await ctx.reportUsage?.({ tool: 'gemini_analyze_video', model: plan.model, state: 'done', billed: false });
+            return failure(new Error(refusal));
           }
-          const mode = needsStatic ? 'static' : processing || 'agentic';
+          // One line on how it ran: the balance's, which says why, or the limits'.
+          const lines = [];
+          if (ctx.limits?.forced === 'balance' && plan.mode === 'static') lines.push(BALANCE_LINE);
+          else if (plan.overridden) lines.push(NOT_ALLOWED_LINE);
 
           return await analyze(ctx, {
             tool: 'gemini_analyze_video',
             kind: 'video',
-            source,
-            prompt,
-            model,
-            thinkingLevel,
-            mimeType,
+            source: args.source,
+            prompt: plan.prompt,
+            model: plan.model,
+            thinkingLevel: args.thinkingLevel,
+            mimeType: args.mimeType,
+            lines,
+            clip: true,
+            // Only when Google returned no usage: the input as the quote counts it.
+            countInput: async () => (await quoteVideo(ctx, args)).input_tokens,
             decorate: (block) => {
-              const decorated = { ...block, resolution: res || config.mediaResolution };
-              if (mode === 'agentic') {
+              const decorated = { ...block, resolution: plan.resolution };
+              if (plan.mode === 'agentic') {
                 decorated.processing = 'agentic';
               } else {
                 const staticConfig = { type: 'static' };
-                if (start !== undefined) staticConfig.start_offset = start;
-                if (end !== undefined) staticConfig.end_offset = end;
-                if (fps !== undefined) staticConfig.fps = fps;
+                if (plan.start !== undefined) staticConfig.start_offset = `${plan.start}s`;
+                if (plan.end !== undefined) staticConfig.end_offset = `${plan.end}s`;
+                if (plan.fps !== undefined) staticConfig.fps = plan.fps;
                 decorated.processing = staticConfig;
               }
               return decorated;

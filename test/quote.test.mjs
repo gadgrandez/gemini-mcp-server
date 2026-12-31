@@ -1,0 +1,189 @@
+// The quote a host asks for before a call (quote() in server.js): what the call will read, counted with Google's
+// countTokens exactly as the call will be sent, and the limits it will run under. Against the mock's countTokens,
+// whose counts are those measured on 2026-12-31 for a 19 s YouTube video: video 1,292, audio 609, text 24.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { quote } from '../server.js';
+import { startMockGemini } from './mock-gemini.mjs';
+
+let mock;
+before(async () => void (mock = await startMockGemini()));
+after(() => mock?.close());
+
+const YOUTUBE = 'https://www.youtube.com/watch?v=short19';
+const DEFAULT_PROMPT = 'Describe what happens in this video, with MM:SS timestamps for each key moment, and summarize what is said.';
+const DURATION = 609 / 32;
+const MEDIA = 1292 + 609;
+
+const counts = () => mock.requests.filter((r) => /:countTokens$/.test(r.path));
+const ask = (args, options = {}) => quote({ apiKey: 'quote-key', baseUrl: mock.url, tool: 'gemini_analyze_video', arguments: args, ...options });
+
+/** The quote of a static video counted whole, before the fields a case changes. */
+const STATIC = {
+  input_tokens: 1925,
+  counted_by: 'count_tokens',
+  duration_seconds: DURATION,
+  media_resolution: 'medium',
+  fps: 1,
+  output_cap: 8192,
+  processing: 'static',
+  agentic_cap: null,
+  extras: [],
+  enforced_input: true,
+};
+
+test('countTokens gets the video, the prompt and the resolution the call will send, on the call’s model', async () => {
+  const before = counts().length;
+  const q = await ask({ source: YOUTUBE, prompt: 'Who speaks?', resolution: 'high', model: 'gemini-4-argon', processing: 'static' });
+  const [request] = counts().slice(before);
+  assert.equal(request.path, '/v1beta/models/gemini-4-argon:countTokens');
+  assert.equal(request.headers['x-goog-api-key'], 'quote-key');
+  assert.deepEqual(request.body, {
+    generateContentRequest: {
+      model: 'models/gemini-4-argon',
+      contents: [{ role: 'user', parts: [{ fileData: { fileUri: YOUTUBE } }, { text: 'Who speaks?' }] }],
+      generationConfig: { mediaResolution: 'MEDIA_RESOLUTION_HIGH' },
+    },
+  });
+  assert.deepEqual(q, { ...STATIC, media_resolution: 'high' });
+});
+
+test('without arguments of its own, the call’s defaults are counted: model, resolution and prompt', async () => {
+  await ask({ source: YOUTUBE });
+  const { body, path } = counts().at(-1);
+  assert.equal(path, '/v1beta/models/gemini-3.8-flash:countTokens');
+  assert.equal(body.generateContentRequest.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_MEDIUM');
+  assert.deepEqual(body.generateContentRequest.contents[0].parts[1], { text: DEFAULT_PROMPT });
+});
+
+test('the duration is the audio tokens over 32; the video tokens are multiplied by the frames per second', async () => {
+  assert.deepEqual(await ask({ source: YOUTUBE, fps: 2 }), { ...STATIC, input_tokens: 24 + 609 + 2 * 1292, fps: 2 });
+  assert.deepEqual(await ask({ source: YOUTUBE, fps: 0.5 }), { ...STATIC, input_tokens: 24 + 609 + 646, fps: 0.5 });
+});
+
+test('agentic video is counted as Google counts it, with no frame rate, and its input is not enforced', async () => {
+  assert.deepEqual(await ask({ source: YOUTUBE }), {
+    ...STATIC,
+    fps: null,
+    processing: 'agentic',
+    agentic_cap: { enforced: false, tokens: null },
+    enforced_input: false,
+  });
+});
+
+test('a clip is its length, and its media tokens are the whole video’s in proportion, rounded up', async () => {
+  assert.deepEqual(await ask({ source: YOUTUBE, startOffset: '00:04', endOffset: 10 }), {
+    ...STATIC,
+    counted_by: 'clip',
+    duration_seconds: 6,
+    input_tokens: 24 + Math.ceil((MEDIA * 6) / DURATION),
+  });
+  assert.deepEqual(await ask({ source: YOUTUBE, startOffset: 15, fps: 2 }), {
+    ...STATIC,
+    counted_by: 'clip',
+    fps: 2,
+    duration_seconds: DURATION - 15,
+    input_tokens: 24 + Math.ceil(((2 * 1292 + 609) * (DURATION - 15)) / DURATION),
+  });
+  // An end past the video ends with it.
+  assert.deepEqual(await ask({ source: YOUTUBE, endOffset: 60 }), { ...STATIC, counted_by: 'clip' });
+});
+
+test('a video without audio has no known duration: a clip of it counts the whole video', async () => {
+  const source = 'https://www.youtube.com/watch?v=noaudio';
+  assert.deepEqual(await ask({ source, processing: 'static' }), { ...STATIC, duration_seconds: null, input_tokens: 24 + 1292 });
+  assert.deepEqual(await ask({ source, startOffset: 4, endOffset: 10 }), { ...STATIC, duration_seconds: 6, input_tokens: 24 + 1292 });
+  assert.deepEqual(await ask({ source, startOffset: 4 }), { ...STATIC, duration_seconds: null, input_tokens: 24 + 1292 });
+});
+
+test('a count without per-modality figures is an upper bound: the total, times the frame rate when above 1', async () => {
+  const source = 'https://www.youtube.com/watch?v=nodetails';
+  assert.deepEqual(await ask({ source, fps: 2 }), { ...STATIC, duration_seconds: null, fps: 2, input_tokens: 2 * 1925 });
+  assert.deepEqual(await ask({ source, fps: 0.5 }), { ...STATIC, duration_seconds: null, fps: 0.5, input_tokens: 1925 });
+});
+
+test('a video Google cannot open (its 400) is rejected, with nothing counted', async () => {
+  assert.deepEqual(await ask({ source: 'https://www.youtube.com/watch?v=missing', processing: 'static' }), {
+    ...STATIC,
+    input_tokens: null,
+    counted_by: 'none',
+    duration_seconds: null,
+    rejected: 'video_unavailable',
+  });
+});
+
+test('a 400 to the person’s own upload is not taken for an unavailable video: only YouTube’s was measured', async () => {
+  const name = 'files/deadbeefdeadbeefdeadbeefdeadbeef';
+  const uploads = { get: (n) => (n === name ? { mimeType: 'video/mp4', sizeBytes: 1000 } : undefined) };
+  assert.deepEqual(await ask({ source: name, processing: 'static' }, { uploads }), { ...STATIC, input_tokens: null, counted_by: 'none', duration_seconds: null });
+});
+
+test('a count that takes too long is given up: nothing counted, nothing rejected', async () => {
+  const started = Date.now();
+  const q = await ask({ source: 'https://www.youtube.com/watch?v=slow', processing: 'static' }, { timeoutMs: 100 });
+  assert.ok(Date.now() - started < 900, 'the quote waited for the count');
+  assert.deepEqual(q, { ...STATIC, input_tokens: null, counted_by: 'none', duration_seconds: null });
+});
+
+test('the call’s limits shape the quote: their output cap, and static processing whatever the agent asked', async () => {
+  assert.deepEqual(await ask({ source: YOUTUBE, processing: 'agentic' }, { limits: { processing: 'static', maxOutputTokens: 2048 } }), {
+    ...STATIC,
+    output_cap: 2048,
+  });
+});
+
+test('links and gs:// files are not counted, and Google is not asked', async () => {
+  const before = counts().length;
+  for (const source of ['https://cdn.example/clip.mp4', 'gs://bucket/clip.mp4']) {
+    assert.deepEqual(await ask({ source, processing: 'static' }), { ...STATIC, input_tokens: null, counted_by: 'none', duration_seconds: null });
+  }
+  assert.equal(counts().length, before);
+});
+
+test('the person’s own upload is counted by its address; anyone else’s is not, and Google is not asked', async () => {
+  const name = 'files/0123456789abcdef0123456789abcdef';
+  const uploads = { get: (n) => (n === name ? { mimeType: 'video/mp4', sizeBytes: 1000 } : undefined) };
+  const before = counts().length;
+  assert.deepEqual(await ask({ source: 'files/ffffffffffffffffffffffffffffffff', processing: 'static' }, { uploads }), {
+    ...STATIC,
+    input_tokens: null,
+    counted_by: 'none',
+    duration_seconds: null,
+  });
+  assert.equal(counts().length, before);
+  assert.deepEqual(await ask({ source: name, processing: 'static' }, { uploads }), STATIC);
+  assert.deepEqual(counts().at(-1).body.generateContentRequest.contents[0].parts[0], {
+    fileData: { fileUri: `https://generativelanguage.googleapis.com/v1beta/${name}`, mimeType: 'video/mp4' },
+  });
+  // Without the host's uploads, no upload is anyone's.
+  assert.equal((await ask({ source: name, processing: 'static' })).counted_by, 'none');
+});
+
+test('arguments the call would refuse are not counted', async () => {
+  const before = counts().length;
+  assert.equal((await ask({ prompt: 'no source' })).counted_by, 'none');
+  assert.equal((await ask({ source: YOUTUBE, fps: 99 })).counted_by, 'none');
+  assert.equal(counts().length, before);
+});
+
+test('other tools are not counted yet: what they may add is named, unenforced', async () => {
+  const none = {
+    input_tokens: null,
+    counted_by: 'none',
+    duration_seconds: null,
+    media_resolution: null,
+    fps: null,
+    output_cap: 8192,
+    processing: null,
+    agentic_cap: null,
+    extras: [],
+    enforced_input: false,
+  };
+  const of = (tool, limits) => quote({ apiKey: 'quote-key', baseUrl: mock.url, tool, arguments: { prompt: 'x' }, limits });
+  assert.deepEqual(await of('gemini_chat'), none);
+  assert.deepEqual(await of('gemini_chat', { maxOutputTokens: 1000 }), { ...none, output_cap: 1000 });
+  assert.deepEqual(await of('gemini_search'), { ...none, extras: [{ kind: 'search_query', max: null, enforced: false }] });
+  assert.deepEqual(await of('gemini_deep_research'), { ...none, extras: [{ kind: 'search_query', max: null, enforced: false }] });
+  assert.deepEqual(await of('gemini_generate_image'), { ...none, extras: [{ kind: 'image_output', max: null, enforced: false }] });
+  assert.deepEqual(await of('gemini_embed'), { ...none, extras: [{ kind: 'embedding_input', max: null, enforced: false }] });
+});

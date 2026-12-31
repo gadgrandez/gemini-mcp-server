@@ -101,7 +101,7 @@ function interactionEvents(body) {
       { event_type: 'step.delta', index: 4, delta: { type: 'text', text: 'El 8 de diciembre es feriado.' } },
       { event_type: 'step.delta', index: 4, delta: { type: 'text_annotation_delta', annotations } },
       { event_type: 'step.stop', index: 4 },
-      completed,
+      JSON.stringify(body.input || []).includes('CUTOFF') ? { ...completed, interaction: { ...completed.interaction, status: 'incomplete' } } : completed,
     ];
   }
 
@@ -118,6 +118,30 @@ function interactionEvents(body) {
       { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Partial' } },
       { event_type: 'step.stop', index: 0, usage: { total_input_tokens: 300, total_output_tokens: 5 } },
       { event_type: 'error', error: { code: 'internal', message: 'model overloaded' } },
+    ];
+  }
+
+  if (input.includes('NOUSAGE')) {
+    // The stream breaks after some text, and no event ever carried usage.
+    return [
+      created,
+      { event_type: 'step.start', index: 0, step: { type: 'model_output', content: [] } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Partial answer' } },
+      { event_type: 'error', error: { code: 'internal', message: 'stream broken' } },
+    ];
+  }
+
+  if (input.includes('CUTOFF')) {
+    // The answer reached max_output_tokens: Google ends the interaction as incomplete, as measured on 2026-12-31.
+    return [
+      created,
+      { event_type: 'step.start', index: 0, step: { type: 'model_output', content: [] } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'The video opens with' } },
+      { event_type: 'step.stop', index: 0 },
+      {
+        event_type: 'interaction.completed',
+        interaction: { id: 'int_cut', status: 'incomplete', usage: { total_input_tokens: 17622, total_output_tokens: 10, total_thought_tokens: 286 } },
+      },
     ];
   }
 
@@ -241,6 +265,7 @@ export async function startMockGemini() {
   const files = new Map();
   const uploads = new Map();
   const research = new Map();
+  const flakyCounts = new Map();
   let counter = 0;
 
   const server = createServer(async (req, res) => {
@@ -373,7 +398,25 @@ export async function startMockGemini() {
     }
 
     if (req.method === 'POST' && /:countTokens$/.test(url.pathname)) {
-      return json(res, 200, { totalTokens: 4321 });
+      const counted = body?.generateContentRequest;
+      if (!counted) return json(res, 200, { totalTokens: 4321 });
+      // A video counted as the quote asks (generateContentRequest), with Google's per-modality counts as measured on
+      // 2026-12-31 for a 19 s YouTube video: video 1,292, audio 609 (19 s × 32), text 24. The file's address picks the
+      // case: missing or deadbeef (Google's 400, as for a video that does not exist, or a live stream), slow, noaudio,
+      // nodetails.
+      const uri = (counted.contents?.[0]?.parts || []).find((p) => p.fileData)?.fileData?.fileUri || '';
+      if (uri.includes('missing') || uri.includes('deadbeef')) return json(res, 400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } });
+      if (uri.includes('slow')) await new Promise((r) => setTimeout(r, 1000));
+      // down: Google failing every count; flaky: failing the first count of each address, answering the next.
+      if (uri.includes('down')) return json(res, 503, { error: { code: 503, status: 'UNAVAILABLE', message: 'The service is currently unavailable.' } });
+      if (uri.includes('flaky')) {
+        flakyCounts.set(uri, (flakyCounts.get(uri) ?? 0) + 1);
+        if (flakyCounts.get(uri) % 2 === 1) return json(res, 503, { error: { code: 503, status: 'UNAVAILABLE', message: 'The service is currently unavailable.' } });
+      }
+      const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: 1292 }];
+      if (!uri.includes('noaudio')) details.push({ modality: 'AUDIO', tokenCount: 609 });
+      const totalTokens = details.reduce((sum, d) => sum + d.tokenCount, 0);
+      return json(res, 200, uri.includes('nodetails') ? { totalTokens } : { totalTokens, promptTokensDetails: details });
     }
 
     if (req.method === 'POST' && /:batchEmbedContents$/.test(url.pathname)) {
@@ -426,6 +469,14 @@ export async function startMockGemini() {
     }
 
     if (req.method === 'POST' && /\/v1beta\/interactions$/.test(url.pathname)) {
+      // Google refuses the request before any processing: nothing is billed.
+      if (JSON.stringify(body?.input || []).includes('REJECT')) {
+        return json(res, 400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } });
+      }
+      // Google fails on its side, with nothing said about usage. No wait between the SDK's retries.
+      if (JSON.stringify(body?.input || []).includes('OVERLOADED')) {
+        return json(res, 500, { error: { code: 500, status: 'INTERNAL', message: 'Internal error.' } }, { 'retry-after-ms': '0' });
+      }
       const slow = JSON.stringify(body?.input || []).includes('SLOW');
       if (slow) await new Promise((r) => setTimeout(r, 1500));
       return sse(res, interactionEvents(body || {}));
