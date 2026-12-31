@@ -113,8 +113,8 @@ test('processing=agentic, which the gateway sends when the balance covers agenti
 
 // max_input_tokens: the video is counted again, as it will be sent, right before the call (the mock's 19 s video: video
 // 1,292, audio 609, text 24 = 1,925 tokens at 1 frame a second).
-const OVER = (tokens, max) => `This video would read about ${tokens.toLocaleString('en-US')} input tokens, more than this call’s limit of ${max.toLocaleString('en-US')}, so it wasn’t sent and nothing was charged. Try again with a shorter clip (startOffset and endOffset), fewer frames per second (fps) or a lower resolution (resolution).`;
-const UNCHECKED = 'The video’s size couldn’t be checked before sending it, so it wasn’t sent and nothing was charged. Try again in a moment.';
+const OVER = (tokens, max) => `This video would read about ${tokens.toLocaleString('en-US')} input tokens, more than this call’s limit of ${max.toLocaleString('en-US')}, so it wasn’t sent. Try again with a shorter clip (startOffset and endOffset), fewer frames per second (fps) or a lower resolution (resolution).`;
+const UNCHECKED = 'The video’s size couldn’t be checked before sending it, so it wasn’t sent. Try again in a moment.';
 
 test('max_input_tokens under the video’s count sends nothing to Google, and the report says nothing was billed', async () => {
   const over = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'static' }, { maxInputTokens: 1924, processing: 'static' });
@@ -163,17 +163,20 @@ test('a video that can’t be counted under max_input_tokens is not sent; a fail
   // A video Google won't open is said to be so.
   const missing = await call('gemini_analyze_video', { source: 'https://www.youtube.com/watch?v=missing19' }, { maxInputTokens: 5000, processing: 'static' });
   assert.equal(missing.request, undefined);
-  assert.match(missing.text, /Gemini can’t open this video \(it may be private, removed or a live stream\), so it wasn’t sent and nothing was charged\. Use a public video that isn’t a live stream\./);
+  assert.match(missing.text, /Gemini can’t open this video \(it may be private, removed or a live stream\), so it wasn’t sent\. Use a public video that isn’t a live stream\./);
 });
 
 test('ultra_high, which Google refuses for video (measured 2026-12-31), is refused before Google, asked or in the limits', async () => {
-  for (const [args, limits] of [[{ source: YOUTUBE, resolution: 'ultra_high' }, undefined], [{ source: YOUTUBE }, { resolution: 'ultra_high', processing: 'static' }]]) {
-    const refused = await call('gemini_analyze_video', args, limits);
-    assert.equal(refused.isError, true);
-    assert.equal(refused.request, undefined);
-    assert.equal(refused.counts.length, 0);
-    assert.match(refused.text, /Video doesn’t support ultra_high resolution, so it wasn’t sent\. Try again with resolution high\./);
-  }
+  // Asked by the agent: the tool's schema doesn't offer it.
+  const asked = await call('gemini_analyze_video', { source: YOUTUBE, resolution: 'ultra_high' });
+  assert.equal(asked.isError, true);
+  assert.equal(asked.request, undefined);
+  // Named in the host's limits: refused with its own message.
+  const limited = await call('gemini_analyze_video', { source: YOUTUBE }, { resolution: 'ultra_high', processing: 'static' });
+  assert.equal(limited.isError, true);
+  assert.equal(limited.request, undefined);
+  assert.equal(limited.counts.length, 0);
+  assert.match(limited.text, /Video can’t use resolution "ultra_high", so it wasn’t sent\. Try again with resolution "high"\./);
 });
 
 test('without max_input_tokens nothing is counted before the call, as before', async () => {

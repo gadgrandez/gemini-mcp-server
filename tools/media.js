@@ -37,6 +37,19 @@ function resolutionField(config) {
     );
 }
 
+/** gemini_analyze_video's resolutions: Google refuses ultra_high for video (400, measured 2026-12-31). */
+const VIDEO_RESOLUTIONS = MEDIA_RESOLUTIONS.filter((r) => r !== 'ultra_high');
+
+function videoResolutionField(config) {
+  return z
+    .enum(VIDEO_RESOLUTIONS)
+    .optional()
+    .describe(
+      `Tokens spent per video frame (default: ${config.mediaResolution === 'ultra_high' ? 'high' : config.mediaResolution}). ` +
+        'Raise it to read small text or fine detail; lower it for long footage.',
+    );
+}
+
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 
 function generationConfig(config, thinkingLevel, limits) {
@@ -105,7 +118,7 @@ function videoArguments(ctx) {
       .max(24)
       .optional()
       .describe('Frames sampled per second, up to 24 (static processing; default 1)'),
-    resolution: resolutionField(ctx.config),
+    resolution: videoResolutionField(ctx.config),
     ...commonFields(ctx, 'gemini_analyze_video'),
   });
 }
