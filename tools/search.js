@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { modelDescription } from '../lib/models.js';
 import { THINKING_LEVELS } from '../lib/config.js';
 import { runInteraction, usageLine } from '../lib/run.js';
+import { cutLine, withOutputCap } from '../lib/limits.js';
 import { success, failure, withDeadline } from './result.js';
 
 function decodeEntities(text) {
@@ -111,7 +112,7 @@ export function registerSearchTools(server, ctx) {
               model: modelId,
               input: [{ type: 'text', text: query }],
               tools,
-              generation_config: { thinking_level: thinkingLevel || config.thinkingLevel },
+              generation_config: withOutputCap({ thinking_level: thinkingLevel || config.thinkingLevel }, ctx.limits),
             },
             { tool: 'gemini_search' },
           );
@@ -119,6 +120,8 @@ export function registerSearchTools(server, ctx) {
           const { web, places } = sourceLines(result.annotations);
           const suggestions = suggestionLinks(result.searchSuggestions, result.searchQueries);
           const sections = [result.text || '(empty response)'];
+          // Only under the host's cap: an answer cut without one said nothing before.
+          if (result.status === 'incomplete' && ctx.limits?.maxOutputTokens !== undefined) sections.push(cutLine(ctx.limits.maxOutputTokens));
           if (places.length) sections.push(`Google Maps sources:\n${places.join('\n')}`);
           if (web.length) sections.push(`Sources:\n${web.join('\n')}`);
           if (suggestions.length) sections.push(`Google Search suggestions:\n${suggestions.join('\n')}`);

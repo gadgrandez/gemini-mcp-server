@@ -112,6 +112,12 @@ test('a video Google cannot open (its 400) is rejected, with nothing counted', a
   });
 });
 
+test('a 400 to the person’s own upload is not taken for an unavailable video: only YouTube’s was measured', async () => {
+  const name = 'files/deadbeefdeadbeefdeadbeefdeadbeef';
+  const uploads = { get: (n) => (n === name ? { mimeType: 'video/mp4', sizeBytes: 1000 } : undefined) };
+  assert.deepEqual(await ask({ source: name, processing: 'static' }, { uploads }), { ...STATIC, input_tokens: null, counted_by: 'none', duration_seconds: null });
+});
+
 test('a count that takes too long is given up: nothing counted, nothing rejected', async () => {
   const started = Date.now();
   const q = await ask({ source: 'https://www.youtube.com/watch?v=slow', processing: 'static' }, { timeoutMs: 100 });

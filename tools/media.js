@@ -6,6 +6,7 @@ import { formatWordTranscript } from '../lib/format.js';
 import { BALANCE_LINE, NOT_ALLOWED_LINE, VIDEO_PROMPT, videoPlan } from '../lib/video.js';
 import { countVideo, outputCap, uncountedQuote } from '../lib/quote.js';
 import { uploadNameOf } from '../lib/uploads.js';
+import { cutLine, withOutputCap } from '../lib/limits.js';
 import { success, failure, withDeadline } from './result.js';
 import { modelDescription } from '../lib/models.js';
 
@@ -38,16 +39,9 @@ function resolutionField(config) {
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 
-/** The host's output cap goes to Google as it came (it includes thinking tokens); without one, nothing is sent. */
 function generationConfig(config, thinkingLevel, limits) {
-  const generation = { thinking_level: thinkingLevel || config.thinkingLevel };
-  if (limits?.maxOutputTokens !== undefined) generation.max_output_tokens = limits.maxOutputTokens;
-  return generation;
+  return withOutputCap({ thinking_level: thinkingLevel || config.thinkingLevel }, limits);
 }
-
-/** Told to the agent when an answer reached the host's output cap. */
-const cutLine = (cap, clip) =>
-  `The answer was cut at the output limit (${cap} tokens). Ask a narrower question${clip ? ', or a shorter clip with startOffset/endOffset' : ''}.`;
 
 /**
  * The answer, the lines the agent must read about how it ran, and the footer. `cap` is the output cap sent, if any:
@@ -55,7 +49,7 @@ const cutLine = (cap, clip) =>
  */
 function finalize(result, model, notes = [], { lines = [], cap, clip = false } = {}) {
   const out = [result.text || '(empty response)'];
-  if (result.status === 'incomplete') out.push(cap === undefined ? '\n[Output was truncated at the maximum output length.]' : `\n${cutLine(cap, clip)}`);
+  if (result.status === 'incomplete') out.push(`\n${cutLine(cap, { clip })}`);
   for (const line of lines) out.push(`\n${line}`);
   const footer = [usageLine(result.usage, model), ...notes.filter(Boolean)];
   out.push(`\n---\n${footer.join('\n')}`);
@@ -145,7 +139,7 @@ export async function quoteVideo(ctx, args) {
   }
   if (!plan) return uncountedQuote('gemini_analyze_video', ctx.limits);
   const part = await countedPart(ctx, parsed.data.source);
-  const counted = part ? await countVideo(ctx, { part, plan }) : { input_tokens: null, counted_by: 'none', duration_seconds: null };
+  const counted = part ? await countVideo(ctx, { part, plan, rejectable: isYouTube(parsed.data.source) }) : { input_tokens: null, counted_by: 'none', duration_seconds: null };
   return {
     input_tokens: counted.input_tokens,
     counted_by: counted.counted_by,
@@ -185,7 +179,7 @@ export function registerMediaTools(server, ctx) {
           const plan = videoPlan(args, config, ctx.limits);
           // One line on how it ran: the balance's, which says why, or the limits'.
           const lines = [];
-          if (ctx.limits?.forced === 'balance') lines.push(BALANCE_LINE);
+          if (ctx.limits?.forced === 'balance' && plan.mode === 'static') lines.push(BALANCE_LINE);
           else if (plan.overridden) lines.push(NOT_ALLOWED_LINE);
 
           return await analyze(ctx, {

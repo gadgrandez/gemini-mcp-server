@@ -76,11 +76,11 @@ function instructions(local) {
  *
  * @typedef {object} CallLimits
  * @property {number} [maxOutputTokens] Sent as generation_config.max_output_tokens (it includes thinking tokens) by
- *   the analysis tools. An answer cut at it tells the agent so.
+ *   the analysis tools, gemini_chat and gemini_search. An answer cut at it tells the agent so.
  * @property {'static'} [processing] gemini_analyze_video runs static, even if the agent asked for agentic, and tells
  *   the agent so in one line.
- * @property {'balance'} [forced] Why static was forced: gemini_analyze_video tells the agent the balance does not
- *   cover agentic mode, in place of the line above.
+ * @property {'balance'} [forced] Why static was forced: gemini_analyze_video, when it runs static, tells the agent the
+ *   balance does not cover agentic mode, in place of the line above.
  */
 
 /**
@@ -101,8 +101,8 @@ function instructions(local) {
  * @property {{ kind: 'search_query' | 'image_output' | 'embedding_input', max: number | null, enforced: boolean }[]} extras
  *   What the call may add beyond its tokens.
  * @property {boolean} enforced_input Whether the input cannot exceed input_tokens (static video).
- * @property {'video_unavailable'} [rejected] Google will not take the video (its 400 to countTokens): it does not
- *   exist, is private or is live.
+ * @property {'video_unavailable'} [rejected] Google will not take the YouTube video (its 400 to countTokens): it does
+ *   not exist, is private or is live. Only YouTube's 400 was measured, so another source's is only not counted.
  */
 
 /**

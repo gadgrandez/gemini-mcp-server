@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { THINKING_LEVELS } from '../lib/config.js';
 import { isImageId, kindOf, resolveSource, sourceDescription, sourceType, toPart } from '../lib/sources.js';
 import { runInteraction, usageLine } from '../lib/run.js';
+import { cutLine, withOutputCap } from '../lib/limits.js';
 import { embeddingUsage } from '../lib/usage.js';
 import { modelDescription, toolsByModel } from '../lib/models.js';
 import { success, failure, withDeadline } from './result.js';
@@ -119,13 +120,12 @@ export function registerGeminiTools(server, ctx) {
           const request = {
             model: modelId,
             input: [...resolved.map((r) => r.block), { type: 'text', text: prompt }],
-            generation_config: { thinking_level: thinkingLevel || config.thinkingLevel },
+            generation_config: withOutputCap({ thinking_level: thinkingLevel || config.thinkingLevel }, ctx.limits),
           };
           if (systemInstruction) request.system_instruction = systemInstruction;
           const result = await runInteraction(ctx, request, { tool: 'gemini_chat' });
           const footer = [usageLine(result.usage, modelId), ...resolved.map((r) => r.note).filter(Boolean)];
-          const truncated =
-            result.status === 'incomplete' ? '\n[Output was truncated at the maximum output length.]' : '';
+          const truncated = result.status === 'incomplete' ? `\n${cutLine(request.generation_config.max_output_tokens)}` : '';
           return success(`${result.text || '(empty response)'}${truncated}\n\n---\n${footer.join('\n')}`);
         } catch (e) {
           failed = true;

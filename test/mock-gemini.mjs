@@ -101,7 +101,7 @@ function interactionEvents(body) {
       { event_type: 'step.delta', index: 4, delta: { type: 'text', text: 'El 8 de diciembre es feriado.' } },
       { event_type: 'step.delta', index: 4, delta: { type: 'text_annotation_delta', annotations } },
       { event_type: 'step.stop', index: 4 },
-      completed,
+      JSON.stringify(body.input || []).includes('CUTOFF') ? { ...completed, interaction: { ...completed.interaction, status: 'incomplete' } } : completed,
     ];
   }
 
@@ -401,9 +401,10 @@ export async function startMockGemini() {
       if (!counted) return json(res, 200, { totalTokens: 4321 });
       // A video counted as the quote asks (generateContentRequest), with Google's per-modality counts as measured on
       // 2026-12-31 for a 19 s YouTube video: video 1,292, audio 609 (19 s × 32), text 24. The file's address picks the
-      // case: missing (Google's 400 for a video that does not exist, or a live stream), slow, noaudio, nodetails.
+      // case: missing or deadbeef (Google's 400, as for a video that does not exist, or a live stream), slow, noaudio,
+      // nodetails.
       const uri = (counted.contents?.[0]?.parts || []).find((p) => p.fileData)?.fileData?.fileUri || '';
-      if (uri.includes('missing')) return json(res, 400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } });
+      if (uri.includes('missing') || uri.includes('deadbeef')) return json(res, 400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } });
       if (uri.includes('slow')) await new Promise((r) => setTimeout(r, 1000));
       const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: 1292 }];
       if (!uri.includes('noaudio')) details.push({ modality: 'AUDIO', tokenCount: 609 });

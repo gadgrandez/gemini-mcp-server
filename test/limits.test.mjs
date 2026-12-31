@@ -67,6 +67,24 @@ test('max_output_tokens goes into generation_config as it came', async () => {
   assert.equal(audio.request?.generation_config.max_output_tokens, 512);
 });
 
+test('gemini_chat and gemini_search send the cap too, and say when an answer reached it', async () => {
+  const chat = await call('gemini_chat', { prompt: 'CUTOFF' }, { maxOutputTokens: 300 });
+  assert.equal(chat.request.generation_config.max_output_tokens, 300);
+  assert.equal(count(chat.text, 'The answer was cut at the output limit (300 tokens). Ask a narrower question.'), 1);
+  const search = await call('gemini_search', { query: 'CUTOFF' }, { maxOutputTokens: 300 });
+  assert.equal(search.request.generation_config.max_output_tokens, 300);
+  assert.equal(count(search.text, 'The answer was cut at the output limit (300 tokens). Ask a narrower question.'), 1);
+  // Without limits, as before: chat's line of before, search's nothing.
+  const before = await call('gemini_chat', { prompt: 'CUTOFF' });
+  assert.deepEqual(before.request.generation_config, { thinking_level: 'low' });
+  assert.equal(count(before.text, OLD_CUT), 1);
+  const searchBefore = await call('gemini_search', { query: 'CUTOFF' });
+  assert.deepEqual(searchBefore.request.generation_config, { thinking_level: 'low' });
+  assert.equal(searchBefore.isError, undefined, searchBefore.text);
+  assert.match(searchBefore.text, /^El 8 de diciembre es feriado\.\n\nSources:/);
+  assert.doesNotMatch(searchBefore.text, /cut at the output limit|Output was truncated/);
+});
+
 test('processing=static wins over the agent’s agentic, and the answer says so in one line', async () => {
   const asked = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'agentic' }, { processing: 'static' });
   assert.deepEqual(asked.request.input[0].processing, { type: 'static' });
@@ -94,6 +112,12 @@ test('forced=balance adds its line, once, in place of the limits line', async ()
     assert.equal(count(text, BALANCE), 1);
     assert.equal(count(text, NOT_ALLOWED), 0);
   }
+});
+
+test('forced=balance without static processing says nothing about static', async () => {
+  const { text, request } = await call('gemini_analyze_video', { source: YOUTUBE }, { forced: 'balance' });
+  assert.equal(request.input[0].processing, 'agentic');
+  assert.doesNotMatch(text, /Analyzed in static mode/);
 });
 
 test('an answer cut at the output limit names the limit and what to ask instead', async () => {
