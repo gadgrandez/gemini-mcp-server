@@ -111,6 +111,67 @@ test('processing=agentic, which the gateway sends when the balance covers agenti
   assert.equal(refused.isError, true);
 });
 
+// max_input_tokens: the video is counted again, as it will be sent, right before the call (the mock's 19 s video: video
+// 1,292, audio 609, text 24 = 1,925 tokens at 1 frame a second).
+const OVER = (tokens, max) => `This video would read about ${tokens} input tokens, more than this call’s limit of ${max}, so it wasn’t sent and nothing was charged.`;
+const UNCHECKED = 'The video couldn’t be measured against this call’s limit, so it wasn’t sent and nothing was charged. Try again in a moment.';
+
+test('max_input_tokens under the video’s count sends nothing to Google, and the report says nothing was billed', async () => {
+  const over = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'static' }, { maxInputTokens: 1924, processing: 'static' });
+  assert.equal(over.isError, true);
+  assert.match(over.text, new RegExp(OVER(1925, 1924).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(over.request, undefined);
+  assert.deepEqual(over.reports, [{ tool: 'gemini_analyze_video', model: 'gemini-3.8-flash', state: 'done', billed: false }]);
+  const exact = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'static' }, { maxInputTokens: 1925, processing: 'static' });
+  assert.equal(exact.isError, undefined, exact.text);
+  assert.ok(exact.request);
+  assert.equal(exact.counts.length, 1);
+});
+
+test('the count before the call is of what is sent: the clip, the frames per second and the resolution', async () => {
+  // A clip of half the video reads half its media: ceil(1,901 × 9.5 / 19.03) + 24 = 973.
+  const clip = await call('gemini_analyze_video', { source: YOUTUBE, startOffset: 0, endOffset: 9.5 }, { maxInputTokens: 1000, processing: 'static' });
+  assert.equal(clip.isError, undefined, clip.text);
+  assert.deepEqual(clip.request.input[0].processing, { type: 'static', start_offset: '0s', end_offset: '9.5s' });
+  const whole = await call('gemini_analyze_video', { source: YOUTUBE }, { maxInputTokens: 1000, processing: 'static' });
+  assert.equal(whole.request, undefined);
+  // Two frames a second read the video twice: 2,584 + 609 + 24 = 3,217.
+  const fps = await call('gemini_analyze_video', { source: YOUTUBE, fps: 2 }, { maxInputTokens: 3000, processing: 'static' });
+  assert.equal(fps.request, undefined);
+  assert.match(fps.text, /about 3217 input tokens/);
+  // The limits' resolution is sent and counted, whatever the agent asked.
+  const high = await call('gemini_analyze_video', { source: YOUTUBE, resolution: 'low' }, { maxInputTokens: 5000, resolution: 'high', processing: 'static' });
+  assert.equal(high.request.input[0].resolution, 'high');
+  assert.equal(high.counts[0].body.generateContentRequest.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_HIGH');
+});
+
+test('a video that can’t be counted under max_input_tokens is not sent; a failed count is asked once more', async () => {
+  const down = await call('gemini_analyze_video', { source: 'https://www.youtube.com/watch?v=down19' }, { maxInputTokens: 5000, processing: 'static' });
+  assert.equal(down.request, undefined);
+  assert.match(down.text, new RegExp(UNCHECKED.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(down.counts.length, 2);
+  assert.deepEqual(down.reports, [{ tool: 'gemini_analyze_video', model: 'gemini-3.8-flash', state: 'done', billed: false }]);
+  const flaky = await call('gemini_analyze_video', { source: 'https://www.youtube.com/watch?v=flaky19' }, { maxInputTokens: 5000, processing: 'static' });
+  assert.equal(flaky.isError, undefined, flaky.text);
+  assert.equal(flaky.counts.length, 2);
+  assert.ok(flaky.request);
+  // A link Google reads by itself can't be counted: not sent, and nothing asked of Google.
+  const link = await call('gemini_analyze_video', { source: 'https://example.com/clip.mp4' }, { maxInputTokens: 5000, processing: 'static' });
+  assert.equal(link.request, undefined);
+  assert.equal(link.counts.length, 0);
+  assert.match(link.text, /couldn’t be measured/);
+  // A video Google won't open is said to be so.
+  const missing = await call('gemini_analyze_video', { source: 'https://www.youtube.com/watch?v=missing19' }, { maxInputTokens: 5000, processing: 'static' });
+  assert.equal(missing.request, undefined);
+  assert.match(missing.text, /Gemini can’t open this video/);
+});
+
+test('without max_input_tokens nothing is counted before the call, as before', async () => {
+  const plain = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'static' }, { maxOutputTokens: 8192, processing: 'static' });
+  assert.ok(plain.request);
+  assert.equal(plain.counts.length, 0);
+});
+
 test('an agent that asked for static reads no line about it', async () => {
   const { request, text } = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'static' }, { processing: 'static' });
   assert.deepEqual(request.input[0].processing, { type: 'static' });

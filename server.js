@@ -80,6 +80,10 @@ function instructions(local) {
  * @property {'static' | 'agentic'} [processing] static: gemini_analyze_video runs static, even if the agent asked for
  *   agentic, and tells the agent so in one line. agentic: the host covers agentic mode, and the call runs as the agent
  *   asked (a clip or fps still make it static).
+ * @property {number} [maxInputTokens] gemini_analyze_video counts the video again, as it will send it, right before
+ *   the call; over this, or when it can't be counted, nothing goes to Google and the report says `billed: false`.
+ * @property {'low' | 'medium' | 'high' | 'ultra_high'} [resolution] gemini_analyze_video sends and counts this resolution,
+ *   whatever the agent asked.
  * @property {'balance'} [forced] Why static was forced: gemini_analyze_video, when it runs static, tells the agent the
  *   balance does not cover agentic mode, in place of the line above.
  */

@@ -3,7 +3,7 @@ import { THINKING_LEVELS, MEDIA_RESOLUTIONS } from '../lib/config.js';
 import { isFilesApi, isYouTube, resolveSource, sourceDescription } from '../lib/sources.js';
 import { runInteraction, usageLine } from '../lib/run.js';
 import { formatWordTranscript } from '../lib/format.js';
-import { BALANCE_LINE, NOT_ALLOWED_LINE, VIDEO_PROMPT, videoPlan } from '../lib/video.js';
+import { BALANCE_LINE, INPUT_UNCHECKED_LINE, NOT_ALLOWED_LINE, VIDEO_PROMPT, VIDEO_UNAVAILABLE_LINE, inputOverLine, videoPlan } from '../lib/video.js';
 import { countVideo, outputCap, uncountedQuote } from '../lib/quote.js';
 import { uploadNameOf } from '../lib/uploads.js';
 import { cutLine, withOutputCap } from '../lib/limits.js';
@@ -124,6 +124,22 @@ async function countedPart(ctx, source) {
 }
 
 /**
+ * Why a video must not be sent under the host's `max_input_tokens`, or undefined when it may: it is counted again, as it
+ * will be sent (the same file, clip, frames per second and resolution), right before the call, so a source that changed
+ * since the quote can't read more than was reserved. A video that can't be counted is not sent either.
+ */
+async function overInputLimit(ctx, source, plan) {
+  const max = ctx.limits?.maxInputTokens;
+  if (max === undefined) return undefined;
+  const part = await countedPart(ctx, source);
+  if (!part) return INPUT_UNCHECKED_LINE;
+  const count = await countVideo(ctx, { part, plan, rejectable: isYouTube(source) });
+  if (count.rejected) return VIDEO_UNAVAILABLE_LINE;
+  if (count.input_tokens === null) return INPUT_UNCHECKED_LINE;
+  return count.input_tokens > max ? inputOverLine(count.input_tokens, max) : undefined;
+}
+
+/**
  * The quote of a gemini_analyze_video call: its arguments as the tool parses them, run as the tool will run them
  * under ctx.limits (lib/video.js), counted by lib/quote.js. Arguments the tool would refuse are not counted.
  *
@@ -177,6 +193,12 @@ export function registerMediaTools(server, ctx) {
       withDeadline(ctx, extra, 'Gemini is watching the video', async () => {
         try {
           const plan = videoPlan(args, config, ctx.limits);
+          // Over the host's input limit nothing goes to Google, and the report says nothing was billed.
+          const refusal = await overInputLimit(ctx, args.source, plan);
+          if (refusal) {
+            await ctx.reportUsage?.({ tool: 'gemini_analyze_video', model: plan.model, state: 'done', billed: false });
+            return failure(new Error(refusal));
+          }
           // One line on how it ran: the balance's, which says why, or the limits'.
           const lines = [];
           if (ctx.limits?.forced === 'balance' && plan.mode === 'static') lines.push(BALANCE_LINE);

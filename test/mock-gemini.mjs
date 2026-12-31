@@ -265,6 +265,7 @@ export async function startMockGemini() {
   const files = new Map();
   const uploads = new Map();
   const research = new Map();
+  const flakyCounts = new Map();
   let counter = 0;
 
   const server = createServer(async (req, res) => {
@@ -406,6 +407,12 @@ export async function startMockGemini() {
       const uri = (counted.contents?.[0]?.parts || []).find((p) => p.fileData)?.fileData?.fileUri || '';
       if (uri.includes('missing') || uri.includes('deadbeef')) return json(res, 400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } });
       if (uri.includes('slow')) await new Promise((r) => setTimeout(r, 1000));
+      // down: Google failing every count; flaky: failing the first count of each address, answering the next.
+      if (uri.includes('down')) return json(res, 503, { error: { code: 503, status: 'UNAVAILABLE', message: 'The service is currently unavailable.' } });
+      if (uri.includes('flaky')) {
+        flakyCounts.set(uri, (flakyCounts.get(uri) ?? 0) + 1);
+        if (flakyCounts.get(uri) % 2 === 1) return json(res, 503, { error: { code: 503, status: 'UNAVAILABLE', message: 'The service is currently unavailable.' } });
+      }
       const details = [{ modality: 'TEXT', tokenCount: 24 }, { modality: 'VIDEO', tokenCount: 1292 }];
       if (!uri.includes('noaudio')) details.push({ modality: 'AUDIO', tokenCount: 609 });
       const totalTokens = details.reduce((sum, d) => sum + d.tokenCount, 0);
