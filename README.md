@@ -157,6 +157,10 @@ A host that accepts only some models passes `models`, the model IDs each tool ac
 
 `uploads` lets the person upload a large file (up to 2 GB) from their own computer straight to the Files API: `gemini_upload_link` takes the file's size and type, opens a resumable upload under a name the server picks (`files/<32 hex>`), records it in the host's store, and returns that name with a `curl` command for macOS, Linux and Windows whose only blank is the file's path. The bytes never pass through the server, and the link is never stored or logged. The analysis tools then accept that name, by any spelling, only for whoever uploaded it; any other gets the same answer as a name that never existed, without asking Google. The file is deleted after one analysis; a failed analysis keeps it a while to try again, and an unused upload is deleted when the store says it is due (`sweepUploads`, with the person's key, at their next call). It needs an agent that can run commands on that computer, such as Claude Code. See `UploadStore` in `server.js`.
 
+`limits` are the host's limits for the call in that request (`CallLimits` in `server.js`), obeyed as they come: `maxOutputTokens` goes to Google as `generation_config.max_output_tokens` (thinking tokens included) in the analysis tools, and an answer cut at it tells the agent the limit and to ask a narrower question or a shorter clip; `processing: 'static'` makes `gemini_analyze_video` static even if the agent asked for agentic, and the answer says so in one line; `forced: 'balance'` replaces that line with one saying the balance does not cover agentic mode. Without `limits`, calls run as before.
+
+`quote({ apiKey, tool, arguments, limits, uploads })` says what a call will read before it runs, for a host that charges first (`Quote` in `server.js`). For `gemini_analyze_video` with a YouTube URL, or the person's own upload when the host passes `uploads` (looked at, never taken), it asks Google's `countTokens` (free) with the video, the prompt and the resolution the call will send: the input is text + audio + video × frames per second for static processing, Google's count as is for agentic; the duration is the audio tokens over 32; a clip takes its share of the media tokens, rounded up. Google's 400 (a video that does not exist, private or live) gives `rejected: 'video_unavailable'`; a count that fails or takes over 5 seconds gives `counted_by: 'none'`. Other sources and other tools are not counted yet (`counted_by: 'none'`), with their output cap and what they may add (`extras`). It never throws.
+
 Without the `local` option, the server reads no local files and never uploads to the Files API, so it also refuses Files API names (`files/...`) and Files API URIs as sources, except the person's own uploads when the host passes `uploads`, including Deep Research documents, and does not offer `gemini_upload_file`, `gemini_list_files` or `gemini_delete_file`. Those would only reach the storage of the host's own API key.
 
 ### Usage reports
@@ -177,10 +181,15 @@ interface UsageReport {
   embedding?: { modality: string; tokens: number }[]; // gemini_embed input tokens per modality
   searchQueries: number;     // every Google Search and Maps query Gemini ran, not deduplicated
   workRef?: string;          // Deep Research interaction ID
+  billed?: false;            // Google refused the request before processing it (a 4xx to its creation)
+  counted_input_tokens?: number | null; // without Google's usage: the input as quote() counts it
+  output_tokens?: number | null;        // without Google's usage: the returned text, by countTokens
+  output_cap?: number;       // without Google's usage: the max_output_tokens sent, else 8192
 }
 ```
 
 - Interactions (chat, search, media and transcription) report `done` when the stream ends, also when it fails; `usage` is omitted when Google returned none. Continuation hops of one call are summed.
+- An interaction without Google's usage reports `billed: false` when Google refused the request before processing it (a 4xx before any event), and otherwise `counted_input_tokens` (counted again as `quote()` counts it; `null` for tools it does not count), `output_tokens` (the text Google returned, by `countTokens`) and `output_cap`. A count that fails is `null`.
 - `gemini_generate_image` reports `done` when its call ends, also when it fails, with the interaction's `usage`; its image tokens are in `usage.output_tokens_by_modality` (modality `image`), which Google bills at the image rate.
 - `gemini_embed` reports `embedding` from the response's `usageMetadata.promptTokenDetails`, lowercased (`text`, `image`, `audio`, `video`, `document`). When only a total is present, it is reported as `text` for text-only requests and as `unspecified` otherwise; with no token counts, `embedding` is omitted.
 - `gemini_deep_research` reports `pending` with the interaction ID as `workRef` as soon as Google returns it, before waiting for the report, so a host that restarts meanwhile still knows whose it is. The first call that sees the research finished (completed or failed), from either research tool, reports `done` with its `usage` and the queries counted from its steps. Later checks by the same user (same job store) report nothing; hosts should still dedupe by `workRef`.
@@ -190,7 +199,7 @@ interface UsageReport {
 
 ## Changes
 
-- Unreleased: `gemini_generate_image` creates and edits images with Nano Banana 3. Links without a known extension are opened to find their file type. Hosts can limit the models each tool offers (`models`), keep created images so they can be edited by ID (`images`), and let the person upload large files straight to the Files API (`uploads`, `gemini_upload_link`).
+- Unreleased: `quote()` counts a video call before it runs; hosts pass each call's `limits` (output cap, static processing); usage reports without Google's usage say whether Google billed it and what could be counted. `gemini_generate_image` creates and edits images with Nano Banana 3. Links without a known extension are opened to find their file type. Hosts can limit the models each tool offers (`models`), keep created images so they can be edited by ID (`images`), and let the person upload large files straight to the Files API (`uploads`, `gemini_upload_link`).
 - 4.1.0: `onUsage` usage reports for hosted servers; hosted servers no longer offer the Files API tools or accept Files API sources.
 
 ## Development
