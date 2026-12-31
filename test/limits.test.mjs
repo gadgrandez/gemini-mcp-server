@@ -1,0 +1,170 @@
+// A host's limits for one call (createServer's `limits`, the gateway's Sofrosine-Call-Limits), and what the usage
+// report says when Google returned no usage. Exercised in process through createHttpHandler, as a host runs it.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { createHttpHandler, createJobStore } from '../server.js';
+import { runInteraction } from '../lib/run.js';
+import { startMockGemini } from './mock-gemini.mjs';
+
+let mock;
+const handlers = [];
+before(async () => void (mock = await startMockGemini()));
+after(async () => {
+  await Promise.all(handlers.map((h) => h.close()));
+  await mock?.close();
+});
+
+const YOUTUBE = 'https://www.youtube.com/watch?v=short19';
+const BALANCE = 'Analyzed in static mode (the whole video at a fixed frame rate): the balance does not cover agentic mode. Add credits to use it.';
+const NOT_ALLOWED = 'Analyzed in static mode (the whole video at a fixed frame rate): this call’s limits do not allow agentic mode.';
+const OLD_CUT = '[Output was truncated at the maximum output length.]';
+
+/** One tool call with these limits; returns the answer's text, Google's interaction request and the usage reports. */
+async function call(name, args, limits) {
+  const reports = [];
+  const handler = createHttpHandler({ apiKey: 'limits-key', baseUrl: mock.url, jobs: createJobStore(), onUsage: (r) => reports.push(r), limits });
+  handlers.push(handler);
+  const client = new Client({ name: 'limits-test', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
+  await client.connect(new StreamableHTTPClientTransport(new URL('https://mcp.test/mcp'), { fetch: (url, init) => handler.fetch(new Request(url, init)) }));
+  const before = mock.requests.length;
+  try {
+    const result = await client.callTool({ name, arguments: args });
+    const sent = mock.requests.slice(before);
+    return {
+      text: result.content.map((c) => c.text).join('\n'),
+      isError: result.isError,
+      request: sent.filter((r) => r.path.endsWith('/interactions')).at(-1)?.body,
+      counts: sent.filter((r) => /:countTokens$/.test(r.path)),
+      reports,
+    };
+  } finally {
+    await client.close();
+  }
+}
+
+const count = (text, line) => text.split(line).length - 1;
+
+test('without limits the request is as before: no output cap, agentic by default', async () => {
+  const { request, text } = await call('gemini_analyze_video', { source: YOUTUBE, prompt: 'What happens?' });
+  assert.deepEqual(request, {
+    store: false,
+    model: 'gemini-3.8-flash',
+    input: [
+      { type: 'video', uri: YOUTUBE, resolution: 'medium', processing: 'agentic' },
+      { type: 'text', text: 'What happens?' },
+    ],
+    generation_config: { thinking_level: 'low' },
+    stream: true,
+  });
+  assert.doesNotMatch(text, /Analyzed in static mode/);
+});
+
+test('max_output_tokens goes into generation_config as it came', async () => {
+  const { request } = await call('gemini_analyze_video', { source: YOUTUBE, thinkingLevel: 'high' }, { maxOutputTokens: 2048 });
+  assert.deepEqual(request.generation_config, { thinking_level: 'high', max_output_tokens: 2048 });
+  const audio = await call('gemini_analyze_audio', { source: 'gs://bucket/voice.mp3' }, { maxOutputTokens: 512 });
+  assert.equal(audio.request?.generation_config.max_output_tokens, 512);
+});
+
+test('processing=static wins over the agent’s agentic, and the answer says so in one line', async () => {
+  const asked = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'agentic' }, { processing: 'static' });
+  assert.deepEqual(asked.request.input[0].processing, { type: 'static' });
+  assert.equal(count(asked.text, NOT_ALLOWED), 1);
+  // The agent's default is agentic too.
+  const byDefault = await call('gemini_analyze_video', { source: YOUTUBE }, { processing: 'static' });
+  assert.deepEqual(byDefault.request.input[0].processing, { type: 'static' });
+  assert.equal(count(byDefault.text, NOT_ALLOWED), 1);
+  // A clip asked with agentic is no error under the limits: static, as they say.
+  const clip = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'agentic', startOffset: 4, fps: 2 }, { processing: 'static' });
+  assert.equal(clip.isError, undefined, clip.text);
+  assert.deepEqual(clip.request.input[0].processing, { type: 'static', start_offset: '4s', fps: 2 });
+});
+
+test('an agent that asked for static reads no line about it', async () => {
+  const { request, text } = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'static' }, { processing: 'static' });
+  assert.deepEqual(request.input[0].processing, { type: 'static' });
+  assert.doesNotMatch(text, /Analyzed in static mode/);
+});
+
+test('forced=balance adds its line, once, in place of the limits line', async () => {
+  for (const args of [{ source: YOUTUBE, processing: 'agentic' }, { source: YOUTUBE, processing: 'static' }]) {
+    const { text, request } = await call('gemini_analyze_video', args, { processing: 'static', forced: 'balance' });
+    assert.deepEqual(request.input[0].processing, { type: 'static' });
+    assert.equal(count(text, BALANCE), 1);
+    assert.equal(count(text, NOT_ALLOWED), 0);
+  }
+});
+
+test('an answer cut at the output limit names the limit and what to ask instead', async () => {
+  const cut = await call('gemini_analyze_video', { source: YOUTUBE, prompt: 'CUTOFF' }, { maxOutputTokens: 300 });
+  assert.equal(count(cut.text, 'The answer was cut at the output limit (300 tokens). Ask a narrower question, or a shorter clip with startOffset/endOffset.'), 1);
+  assert.doesNotMatch(cut.text, /Output was truncated/);
+  const image = await call('gemini_analyze_image', { source: 'gs://bucket/photo.png', prompt: 'CUTOFF' }, { maxOutputTokens: 300 });
+  assert.equal(count(image.text, 'The answer was cut at the output limit (300 tokens). Ask a narrower question.'), 1);
+  // Without limits, the line of before.
+  const before = await call('gemini_analyze_video', { source: YOUTUBE, prompt: 'CUTOFF' });
+  assert.equal(count(before.text, OLD_CUT), 1);
+  assert.doesNotMatch(before.text, /cut at the output limit/);
+});
+
+test('Google refusing the request before any processing reports it unbilled', async () => {
+  const video = await call('gemini_analyze_video', { source: YOUTUBE, prompt: 'REJECT' }, { maxOutputTokens: 1024 });
+  assert.equal(video.isError, true);
+  assert.deepEqual(video.reports, [{ tool: 'gemini_analyze_video', model: 'gemini-3.8-flash', state: 'done', billed: false, searchQueries: 0 }]);
+  assert.equal(video.counts.length, 0);
+  const chat = await call('gemini_chat', { prompt: 'REJECT' });
+  assert.deepEqual(chat.reports, [{ tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', billed: false, searchQueries: 0 }]);
+});
+
+test('work that ended without usage reports the counted input, the output counted from its text and the cap', async () => {
+  const video = await call('gemini_analyze_video', { source: YOUTUBE, prompt: 'NOUSAGE', processing: 'static', fps: 2 }, { maxOutputTokens: 1024 });
+  assert.equal(video.isError, true);
+  assert.deepEqual(video.reports, [
+    { tool: 'gemini_analyze_video', model: 'gemini-3.8-flash', state: 'done', searchQueries: 0, counted_input_tokens: 24 + 609 + 2 * 1292, output_tokens: 4321, output_cap: 1024 },
+  ]);
+  // The input as the quote counts it, at the resolution sent; the output is the text Google returned.
+  assert.equal(video.counts.length, 2);
+  const input = video.counts.find((r) => r.body.generateContentRequest);
+  const output = video.counts.find((r) => r.body.contents);
+  assert.equal(input.body.generateContentRequest.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_MEDIUM');
+  assert.deepEqual(output.body, { contents: [{ role: 'user', parts: [{ text: 'Partial answer' }] }] });
+  assert.equal(output.headers['x-goog-api-key'], 'limits-key');
+});
+
+test('a tool the quote does not count reports its input as unknown, and the default cap without limits', async () => {
+  const chat = await call('gemini_chat', { prompt: 'NOUSAGE' });
+  assert.deepEqual(chat.reports, [
+    { tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', searchQueries: 0, counted_input_tokens: null, output_tokens: 4321, output_cap: 8192 },
+  ]);
+});
+
+test('a failure of Google’s own after the request was taken is not unbilled', async () => {
+  const chat = await call('gemini_chat', { prompt: 'OVERLOADED' });
+  assert.equal(chat.isError, true);
+  assert.equal(chat.reports.length, 1);
+  assert.equal(chat.reports[0].billed, undefined);
+  assert.deepEqual(chat.reports[0], { tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', searchQueries: 0, counted_input_tokens: null, output_tokens: 0, output_cap: 8192 });
+});
+
+test('an input count that fails leaves its field null', async () => {
+  const video = await call('gemini_analyze_video', { source: 'https://www.youtube.com/watch?v=missing', prompt: 'NOUSAGE', processing: 'static' });
+  assert.equal(video.reports[0].counted_input_tokens, null);
+  assert.equal(video.reports[0].output_tokens, 4321);
+});
+
+test('a 4xx after Google took the request, such as a later continuation’s, is not unbilled', async () => {
+  const reports = [];
+  const ai = {
+    interactions: {
+      create: async () =>
+        (async function* () {
+          yield { event_type: 'interaction.created', interaction: { id: 'hop_1', status: 'in_progress' } };
+          throw Object.assign(new Error('400 Request contains an invalid argument.'), { status: 400 });
+        })(),
+    },
+  };
+  const ctx = { ai, config: { store: false, timeoutMs: 1000 }, reportUsage: async (r) => void reports.push(r), reportsUsage: true, apiKey: 'limits-key', baseUrl: mock.url };
+  await assert.rejects(runInteraction(ctx, { model: 'gemini-3.8-flash', input: [] }, { tool: 'gemini_chat' }));
+  assert.deepEqual(reports, [{ tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', usage: undefined, searchQueries: 0, counted_input_tokens: null, output_tokens: 0, output_cap: 8192 }]);
+});

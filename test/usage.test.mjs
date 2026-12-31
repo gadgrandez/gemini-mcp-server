@@ -128,11 +128,14 @@ test('a failed interaction still reports the usage Google returned', async () =>
   ]);
 });
 
-test('a failure before any usage arrived reports no usage field', async () => {
+test('a failure before any usage arrived reports no usage field, but what could be counted', async () => {
   const u = user();
   const r = await call(u, 'gemini_chat', { prompt: 'REFUSE' });
   assert.equal(r.isError, true);
-  assert.deepEqual(u.reports, [{ tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', searchQueries: 0 }]);
+  // No text came back, and gemini_chat's input is not counted (lib/quote.js); the cap is the default, without limits.
+  assert.deepEqual(u.reports, [
+    { tool: 'gemini_chat', model: 'gemini-3.8-flash', state: 'done', searchQueries: 0, counted_input_tokens: null, output_tokens: 0, output_cap: 8192 },
+  ]);
   assert.ok(!('usage' in u.reports[0]));
 });
 

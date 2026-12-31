@@ -3,7 +3,8 @@ import { buildConfig, createClient } from './lib/config.js';
 import { createJobStore } from './lib/jobs.js';
 import { createUsageReporter } from './lib/usage.js';
 import { offeredModels } from './lib/models.js';
-import { registerMediaTools } from './tools/media.js';
+import { quoteVideo, registerMediaTools } from './tools/media.js';
+import { COUNT_TIMEOUT_MS, uncountedQuote } from './lib/quote.js';
 import { registerFileTools } from './tools/files.js';
 import { registerGeminiTools } from './tools/gemini.js';
 import { registerResearchTools } from './tools/research.js';
@@ -60,6 +61,48 @@ function instructions(local) {
  * @property {number} searchQueries Google Search and Google Maps grounding queries Gemini ran,
  *   not deduplicated across steps (Google bills each query).
  * @property {string} [workRef] Deep Research interaction ID.
+ * @property {false} [billed] Present, false, only when Google refused the request before processing it (a 4xx to
+ *   the interaction's creation): nothing was used. Reported without `usage`.
+ * @property {number | null} [counted_input_tokens] When the work ended without Google's usage, and Google did not
+ *   refuse it: the input as the call's quote counts it (quote()), null when it is not counted or the count failed.
+ * @property {number | null} [output_tokens] With counted_input_tokens: the tokens of the text Google returned, by
+ *   countTokens, null when the count failed. Thinking tokens are not in it.
+ * @property {number} [output_cap] With counted_input_tokens: the max_output_tokens sent, or the default a quote names
+ *   (8192) when none was.
+ */
+
+/**
+ * A host's limits for one call, which the server obeys as they come (the gateway's Sofrosine-Call-Limits).
+ *
+ * @typedef {object} CallLimits
+ * @property {number} [maxOutputTokens] Sent as generation_config.max_output_tokens (it includes thinking tokens) by
+ *   the analysis tools. An answer cut at it tells the agent so.
+ * @property {'static'} [processing] gemini_analyze_video runs static, even if the agent asked for agentic, and tells
+ *   the agent so in one line.
+ * @property {'balance'} [forced] Why static was forced: gemini_analyze_video tells the agent the balance does not
+ *   cover agentic mode, in place of the line above.
+ */
+
+/**
+ * What a call will read and the limits it will run under, before it runs. Only gemini_analyze_video is counted
+ * today; other tools get `counted_by: 'none'`.
+ *
+ * @typedef {object} Quote
+ * @property {number | null} input_tokens Input tokens the call will be billed at most, as far as countTokens tells
+ *   (+4 to +14 % over Google's bill when measured); null when not counted.
+ * @property {'count_tokens' | 'duration' | 'clip' | 'none'} counted_by count_tokens: counted whole; clip: a clip's
+ *   share of the whole count; none: not counted. duration is reserved for counts from a duration alone.
+ * @property {number | null} duration_seconds The video's length, or the clip's; null when unknown.
+ * @property {string | null} media_resolution The resolution that will be sent.
+ * @property {number | null} fps Frames per second of static processing (1 unless the agent chose); null otherwise.
+ * @property {number} output_cap The max_output_tokens that will be sent; 8192 when the limits name none.
+ * @property {'static' | 'agentic' | null} processing The processing that will run.
+ * @property {{ enforced: false, tokens: null } | null} agentic_cap Agentic video has no input cap at Google.
+ * @property {{ kind: 'search_query' | 'image_output' | 'embedding_input', max: number | null, enforced: boolean }[]} extras
+ *   What the call may add beyond its tokens.
+ * @property {boolean} enforced_input Whether the input cannot exceed input_tokens (static video).
+ * @property {'video_unavailable'} [rejected] Google will not take the video (its 400 to countTokens): it does not
+ *   exist, is private or is live.
  */
 
 /**
@@ -132,8 +175,9 @@ function instructions(local) {
  * @param {ImageStore} [options.images] Keeps the images gemini_generate_image creates for a while, so the person can
  *   edit one next: each comes with an ID that references (and any image source) accepts. Without it, images come
  *   without an ID, as before.
+ * @param {CallLimits} [options.limits] The host's limits for this request's call. Without them, calls run as before.
  */
-export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage, models, refusedHosts = [], publicAddress, fetch, images, uploads } = {}) {
+export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJobStore(), onUsage, models, refusedHosts = [], publicAddress, fetch, images, uploads, limits } = {}) {
   const config = buildConfig(env);
   const ctx = {
     ai: createClient(apiKey, config, baseUrl ?? env.GEMINI_BASE_URL),
@@ -141,6 +185,10 @@ export function createServer({ apiKey, env = {}, baseUrl, local, jobs = createJo
     jobs,
     local,
     reportUsage: createUsageReporter(onUsage),
+    // Counts for a report without Google's usage are made only for a host that takes reports.
+    reportsUsage: typeof onUsage === 'function',
+    limits,
+    countTimeoutMs: COUNT_TIMEOUT_MS,
     models: offeredModels(models),
     refusedHosts: refusedHosts.map((host) => String(host).toLowerCase()),
     publicAddress,
@@ -194,6 +242,34 @@ export async function sweepUploads({ apiKey, baseUrl, env = {}, uploads }) {
 export async function sweepAbandonedUploads({ apiKey, baseUrl, env = {}, olderThanMs }) {
   const config = buildConfig(env);
   return deleteAbandonedUploads(createClient(apiKey, config, baseUrl ?? env.GEMINI_BASE_URL), { olderThanMs });
+}
+
+/**
+ * What a call will read and the limits it will run under, before it runs, for a host that charges for it first.
+ * `args` are the call's own arguments, `limits` the ones the call will carry. Counting asks Google's countTokens
+ * (free) with the person's key, once, for at most `timeoutMs`; anything that goes wrong is `counted_by: 'none'`,
+ * and only Google refusing the video is `rejected`. Never throws.
+ *
+ * @param {{ apiKey: string, baseUrl?: string, env?: Record<string, string|undefined>, tool: string, arguments?: object,
+ *   limits?: CallLimits, uploads?: Pick<UploadStore, 'get'>, timeoutMs?: number }} options `uploads` lets the person's
+ *   own uploads be counted; never taken.
+ * @returns {Promise<Quote>}
+ */
+export async function quote({ apiKey, baseUrl, env = {}, tool, arguments: args, limits, uploads, timeoutMs = COUNT_TIMEOUT_MS }) {
+  try {
+    const config = buildConfig(env);
+    const ctx = {
+      config,
+      apiKey,
+      baseUrl: baseUrl ?? env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com',
+      limits,
+      uploads,
+      countTimeoutMs: timeoutMs,
+    };
+    return tool === 'gemini_analyze_video' ? await quoteVideo(ctx, args) : uncountedQuote(tool, limits);
+  } catch {
+    return uncountedQuote(tool, limits);
+  }
 }
 
 /**
