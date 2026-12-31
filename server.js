@@ -77,8 +77,9 @@ function instructions(local) {
  * @typedef {object} CallLimits
  * @property {number} [maxOutputTokens] Sent as generation_config.max_output_tokens (it includes thinking tokens) by
  *   the analysis tools, gemini_chat and gemini_search. An answer cut at it tells the agent so.
- * @property {'static'} [processing] gemini_analyze_video runs static, even if the agent asked for agentic, and tells
- *   the agent so in one line.
+ * @property {'static' | 'agentic'} [processing] static: gemini_analyze_video runs static, even if the agent asked for
+ *   agentic, and tells the agent so in one line. agentic: the host covers agentic mode, and the call runs as the agent
+ *   asked (a clip or fps still make it static).
  * @property {'balance'} [forced] Why static was forced: gemini_analyze_video, when it runs static, tells the agent the
  *   balance does not cover agentic mode, in place of the line above.
  */

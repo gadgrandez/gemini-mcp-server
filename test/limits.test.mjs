@@ -99,6 +99,18 @@ test('processing=static wins over the agent’s agentic, and the answer says so 
   assert.deepEqual(clip.request.input[0].processing, { type: 'static', start_offset: '4s', fps: 2 });
 });
 
+test('processing=agentic, which the gateway sends when the balance covers agentic, runs the call as the agent asked', async () => {
+  const agentic = await call('gemini_analyze_video', { source: YOUTUBE }, { maxOutputTokens: 8192, processing: 'agentic' });
+  assert.equal(agentic.request.input[0].processing, 'agentic');
+  assert.equal(agentic.request.generation_config.max_output_tokens, 8192);
+  assert.doesNotMatch(agentic.text, /Analyzed in static mode/);
+  const clip = await call('gemini_analyze_video', { source: YOUTUBE, startOffset: 4, endOffset: 9 }, { maxOutputTokens: 8192, processing: 'agentic' });
+  assert.deepEqual(clip.request.input[0].processing, { type: 'static', start_offset: '4s', end_offset: '9s' });
+  assert.doesNotMatch(clip.text, /Analyzed in static mode/);
+  const refused = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'agentic', fps: 2 }, { processing: 'agentic' });
+  assert.equal(refused.isError, true);
+});
+
 test('an agent that asked for static reads no line about it', async () => {
   const { request, text } = await call('gemini_analyze_video', { source: YOUTUBE, processing: 'static' }, { processing: 'static' });
   assert.deepEqual(request.input[0].processing, { type: 'static' });
